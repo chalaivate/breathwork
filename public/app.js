@@ -2596,40 +2596,59 @@ const A = (() => {
 })();
 
 /* ---------- sleep timer ----------
-   The fade is written into the audio clock up front, so it still happens if the phone freezes this page. */
+   The fade is written into the audio clock up front, so it still happens if the phone freezes this page.
+   Its volume follows from the time left alone, so after a phone call or a pause it goes on down from there. */
 const T = {
   end: 0,
   left: 0,
+  total: 0,
   ctxEnd: 0,
   done: () => {},
+  /* start a new timer */
   set(sec) {
-    T.left = sec;
-    T.end = Date.now() + sec * 1000;
+    T.run(sec, sec);
+  },
+  /* carry on with the time that was left */
+  run(left = T.remain(), total = T.total) {
+    T.left = left;
+    T.total = total;
+    T.end = Date.now() + left * 1000;
     T.book();
   },
   remain() {
     return T.end ? Math.max(0, (T.end - Date.now()) / 1000) : T.left;
   },
   book() {
-    const c = A.ctx;
-    if (!c) return;
-    const g = A.timerG.gain,
-      now = c.currentTime,
+    const g = T.freeze();
+    if (!g) return;
+    const now = A.ctx.currentTime,
       left = T.remain(),
-      fade = Math.min(S.fade * 60, left * 0.9),
-      cur = g.value,
-      from = now + left - fade;
-    g.cancelScheduledValues(0);
-    g.setValueAtTime(cur, now);
-    if (cur < 1) g.linearRampToValueAtTime(1, Math.min(now + 2, from));
-    g.setValueAtTime(1, Math.max(from, now + 0.01));
-    for (let i = 1; i <= 24; i++) g.linearRampToValueAtTime(Math.pow(1 - i / 24, 1.8), from + (fade * i) / 24);
+      fade = Math.min(S.fade * 60, T.total * 0.9),
+      vol = x => Math.min(1, x / fade) ** 1.8,
+      from = now + left - fade,
+      near = Math.min(2, left);
+    /* get to the right volume within 2 seconds, then follow the curve */
+    g.linearRampToValueAtTime(vol(left - near), now + near);
+    if (from > now + near) g.setValueAtTime(1, from);
+    for (let i = 1; i <= 24; i++) {
+      const t = from + (fade * i) / 24;
+      if (t > now + near) g.linearRampToValueAtTime((1 - i / 24) ** 1.8, t);
+    }
     T.ctxEnd = now + left;
+  },
+  /* drop the booked fade and stay at the volume it has reached */
+  freeze() {
+    if (!A.ctx) return null;
+    const g = A.timerG.gain,
+      v = g.value;
+    g.cancelScheduledValues(0);
+    g.setValueAtTime(v, A.ctx.currentTime);
+    return g;
   },
   hold() {
     T.left = T.remain();
     T.end = 0;
-    T.open();
+    T.freeze();
   },
   clear() {
     T.end = 0;
@@ -2637,13 +2656,7 @@ const T = {
     T.open();
   },
   open() {
-    if (!A.ctx) return;
-    const g = A.timerG.gain,
-      n = A.ctx.currentTime,
-      v = g.value;
-    g.cancelScheduledValues(0);
-    g.setValueAtTime(v, n);
-    g.linearRampToValueAtTime(1, n + 1.2);
+    T.freeze()?.linearRampToValueAtTime(1, A.ctx.currentTime + 1.2);
   },
   check() {
     if (!T.end) return;
@@ -3019,8 +3032,8 @@ function playMix() {
     return;
   }
   A.play(1, 0.5);
-  const s = T.left > 0 ? T.left : S.timer * 60;
-  if (s) T.set(s);
+  if (T.remain() > 0) T.run();
+  else if (S.timer) T.set(S.timer * 60);
   else T.clear();
   sync();
 }
@@ -3179,6 +3192,7 @@ function begin(p, s) {
     over: false,
     was,
     left,
+    total: T.total,
     off: null,
     next: 0,
     said: -1,
@@ -3187,7 +3201,10 @@ function begin(p, s) {
   if (was) A.level(S.bg, 0.8);
   else if (hasMix() && S.bg > 0) A.play(S.bg, 1);
   if (s.chain && S.timer) T.set(LEAD + X.pl.total + S.timer * 60);
-  else T.hold();
+  else {
+    T.hold();
+    T.open();
+  }
   A.cueOn();
   if (!p.kind) A.chime(1, 0.5);
   if (p.kind !== 'sit') say('เตรียมตัว'); /* spoken inside the tap, or iOS keeps the voice off */
@@ -3395,7 +3412,7 @@ function sDone() {
 /* keep = let the sound mix carry on */
 function closeSession(keep) {
   if (!X) return;
-  const { was, left, over, s } = X;
+  const { was, left, total, over, s } = X;
   clearInterval(X.timer);
   const t = over ? 0 : sNow();
   if (!over) A.cueEnd();
@@ -3415,7 +3432,7 @@ function closeSession(keep) {
     }
   } else if (was) {
     A.level(1, 0.6);
-    if (left > 0) T.set(left);
+    if (left > 0) T.run(left, total);
     else T.clear();
   } else {
     T.clear();
