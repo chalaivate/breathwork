@@ -2722,7 +2722,7 @@ function planText(m) {
 function row(p, { title = p.n, text = p.d + ' · ' + amount(p, opts(p).val), show = true, moment = '' } = {}) {
   const m = moment ? ` data-m="${moment}"` : '',
     safe = p.g !== 'power';
-  return `<div class="row"><button class="open" data-act="info" data-id="${p.id}"${m}><canvas class="med" data-med="${p.id}" aria-hidden="true"></canvas><span><b>${title}</b><span class="d">${text}</span>${show ? tags(p, 2) : ''}</span></button><button class="pl" data-act="${safe ? 'start' : 'info'}" data-id="${p.id}"${m} aria-label="${safe ? 'เริ่ม' : 'อ่านข้อควรระวังก่อนเริ่ม'} ${title}">${ic('play', 20)}</button></div>`;
+  return `<div class="row"><button class="open" data-act="info" data-id="${p.id}"${m}><canvas class="med" data-med="${p.id}" aria-hidden="true"></canvas><span><b>${title}</b><span class="d">${esc(text)}</span>${show ? tags(p, 2) : ''}</span></button><button class="pl" data-act="${safe ? 'start' : 'info'}" data-id="${p.id}"${m} aria-label="${safe ? 'เริ่ม' : 'อ่านข้อควรระวังก่อนเริ่ม'} ${title}">${ic('play', 20)}</button></div>`;
 }
 function rToday() {
   const h = hourNow(),
