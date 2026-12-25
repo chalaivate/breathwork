@@ -772,6 +772,9 @@ nav button[aria-current='page'] {
     env(safe-area-inset-left, 0px);
   touch-action: none;
 }
+.full:focus {
+  outline: 0;
+}
 .full .bar {
   display: grid;
   grid-template-columns: 44px 1fr 44px;

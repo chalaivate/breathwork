@@ -2708,8 +2708,18 @@ const tint = c => {
   $('meta[name=theme-color]').content = c;
 };
 const cover = () => {
-  root.classList.toggle('over', !!X || nightOn);
+  const on = !!X || nightOn;
+  root.classList.toggle('over', on);
+  $('#app').inert = $('#dock').inert = on;
   tint(nightOn ? '#000000' : '#0d070c');
+  track();
+};
+/* focus goes back to the button that opened a screen; lists are drawn again meanwhile, so look for its twin */
+let opener = null;
+const refocus = () => {
+  const o = opener,
+    twin = b => ['act', 'id', 'm'].every(k => b.dataset[k] === o.dataset[k]);
+  (!o || o.isConnected ? o : $$('#app [data-act]').find(twin))?.focus({ preventScroll: true });
 };
 
 /* ----- today ----- */
@@ -3129,6 +3139,7 @@ function openNight() {
   n.classList.remove('done');
   n.hidden = false;
   cover();
+  n.focus({ preventScroll: true });
   wake(true);
   nTick();
   peek();
@@ -3140,6 +3151,7 @@ function closeNight() {
   cover();
   wake(false);
   rToday();
+  refocus();
   kick();
 }
 
@@ -3218,7 +3230,7 @@ function begin(p, s) {
   sTick();
   sync();
   kick();
-  $('#session').focus?.();
+  $('#session').focus({ preventScroll: true });
 }
 function sTick() {
   if (!X || X.over) return;
@@ -3447,6 +3459,7 @@ function closeSession(keep) {
   }
   rToday();
   if (tab === 'breathe') rBreathe();
+  refocus();
   sync();
   kick();
 }
@@ -3456,6 +3469,7 @@ function sheet(title, body, foot = '') {
   D = null;
   dlg.innerHTML = `<div class="sh" tabindex="-1" autofocus><button class="icb shx" data-act="close" aria-label="ปิด">${ic('close', 22)}</button>${title ? `<h2 id="dlgT">${title}</h2>` : ''}${body}</div>${foot ? `<div class="sf">${foot}</div>` : ''}`;
   if (!dlg.open) dlg.showModal();
+  track();
   $('.sh', dlg).scrollTop = 0;
   medals(dlg);
   syncRanges(dlg);
@@ -4098,7 +4112,10 @@ document.addEventListener('click', e => {
     return;
   }
   const b = e.target.closest('[data-act]');
-  if (b && ACT[b.dataset.act]) ACT[b.dataset.act](b, e);
+  if (!b || !ACT[b.dataset.act]) return;
+  /* only if focus was there: a tap on iPhone does not focus the button, and must not leave a ring on it later */
+  if (b.closest('#app, #dock')) opener = b === document.activeElement || !e.detail ? b : null;
+  ACT[b.dataset.act](b, e);
 });
 /* iOS only sends taps on bare surfaces to an element with its own listener */
 $('#night').addEventListener('click', e => {
@@ -4111,6 +4128,7 @@ $('#night').addEventListener('click', e => {
   if (!n.classList.contains('awake')) e.stopPropagation();
   peek();
 });
+$('#night').addEventListener('focusin', peek);
 dlg.addEventListener('click', e => {
   if (e.target === dlg) dlg.close();
 });
@@ -4125,6 +4143,8 @@ dlg.addEventListener('close', () => {
     rBreathe();
     scrollTo(0, y);
   }
+  if (!X && !nightOn) refocus();
+  track();
 });
 document.addEventListener('input', e => {
   const el = e.target;
@@ -4159,6 +4179,33 @@ document.addEventListener('keydown', e => {
     else if (X) closeSession(false);
   }
 });
+
+/* ----- the Back button -----
+   Every open screen (practice, night, sheet) has its own entry in the browser history,
+   so Back closes the one on top and leaves the app only when none is open. */
+const covers = () => !!X + nightOn + dlg.open,
+  depth = () => history.state?.ning || 0;
+let leaving = false;
+function track() {
+  /* after the current tap is done: one screen may be closing while the next one opens */
+  queueMicrotask(() => {
+    if (leaving) return;
+    let n = depth();
+    const want = covers();
+    while (n < want) history.pushState({ ning: ++n }, '');
+    if (n > want) {
+      leaving = true;
+      history.go(want - n);
+    }
+  });
+}
+addEventListener('popstate', () => {
+  if (leaving) leaving = false; /* our own step back, the screen is closed already */
+  else while (covers() > depth()) dlg.open ? dlg.close() : nightOn ? closeNight() : closeSession(false);
+  track();
+});
+history.scrollRestoration = 'manual';
+if (depth()) history.go(-depth()); /* reloaded with a screen open */
 
 /* ----- the phone's own events ----- */
 function back() {
