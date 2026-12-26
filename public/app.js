@@ -4322,4 +4322,11 @@ document.fonts?.ready.then(() => {
 });
 setTimeout(() => A.prepare(), 700);
 
+/* after the first visit the app opens without a connection too, see sw.js */
+if (navigator.serviceWorker)
+  addEventListener('load', () => {
+    navigator.serviceWorker.controller?.postMessage('save');
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  });
+
 })();
