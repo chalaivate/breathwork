@@ -1866,7 +1866,7 @@ const S = (() => {
           .map((x, i) => ({ id: String(x.id || 'my' + i), n: String(x.n).slice(0, 40), m: cleanMix(x.m) }))
       : [],
     ack: d.ack && typeof d.ack === 'object' ? d.ack : {},
-    detour: !!d.detour,
+    far: d.far === true /* the way out through a media element has played on with this iPhone's screen off */,
     log,
     opt,
   };
@@ -1917,6 +1917,33 @@ function opts(p, over = {}) {
   };
 }
 
+/* ---------- a record of what happens to the sound ----------
+   An iPhone can take the sound away without telling the page why. The latest events are kept on this device only,
+   and shown from the guide, or when the page is opened with #log at the end of its address. */
+const LOG = 'ning.log';
+let lines = [],
+  logT = 0;
+try {
+  const l = JSON.parse(localStorage.getItem(LOG));
+  if (Array.isArray(l)) lines = l;
+} catch (_) {}
+const keepLog = () => {
+    clearTimeout(logT);
+    try {
+      localStorage.setItem(LOG, JSON.stringify(lines));
+    } catch (_) {}
+  },
+  jot = s => {
+    const d = new Date();
+    lines.push(d.toTimeString().slice(0, 8) + '.' + String(d.getMilliseconds()).padStart(3, '0') + ' ' + s);
+    if (lines.length > 300) lines = lines.slice(-250);
+    clearTimeout(logT);
+    logT = setTimeout(keepLog, 500);
+  };
+jot(
+  `page opened ${new Date().toDateString()}${matchMedia('(display-mode: standalone)').matches || navigator.standalone ? ' from the Home Screen' : ''}`,
+);
+
 /* ---------- audio engine ----------
    nature + tone + bell -> mixG (play / pause / level under a session) -> timerG (sleep fade) -> limiter
    session cues and test strikes go round the first two so the sleep timer never clips them. */
@@ -1939,8 +1966,8 @@ const A = (() => {
     spk = null,
     aimed = null,
     dark = null,
-    cutAt = -1e9,
     gen = 0,
+    lvl = 1,
     busy = 0,
     watch = () => {};
   let playing = false,
@@ -1953,6 +1980,7 @@ const A = (() => {
     strikes = [],
     preview = [];
   const layers = new Map();
+  navigator.audioSession?.addEventListener?.('statechange', () => note('phone'));
 
   /* synthesis runs in workers, or on the page if the browser refuses them */
   const helper = () => {
@@ -2054,7 +2082,10 @@ const A = (() => {
     lim.ratio.value = 14;
     lim.attack.value = 0.004;
     lim.release.value = 0.3;
+    aimed = null;
     aim(ctx.destination);
+    way ??= usual();
+    born = stamp();
     out = gain(1, lim);
     timerG = gain(1, out);
     mixG = gain(0, timerG);
@@ -2066,60 +2097,238 @@ const A = (() => {
     an.fftSize = 1024;
     wave = new Float32Array(1024);
     for (const n of [toneG, bellG, fx]) n.connect(an);
+    let was = ctx.state;
     ctx.onstatechange = () => {
-      if (ctx.state !== 'running') cutAt = performance.now();
+      const from = was;
+      was = ctx.state;
+      if (was !== 'running') cutAt = stamp();
+      note('state');
+      /* put to sleep by neither the app nor a call: pause was pressed outside the page, or the headphones came off */
+      if (apple && from === 'running' && was === 'suspended' && !own && wanted() && !early()) {
+        own = true;
+        watch('pause');
+      } else mind();
       watch();
     };
   }
 
-  /* An iPhone stops Web Audio when its screen goes off, except when the page holds a playback session (iOS 17.5 and up,
-     and Safari ignores the request inside another site's frame) or when the sound leaves through a media element.
-     So the plain way out is used where it is allowed, and the detour everywhere else. */
+  /* ----- when an iPhone takes the sound away -----
+     It stops Web Audio once the screen is off, unless the page holds a playback session (iOS 17.5 and up, and Safari
+     ignores the request inside another site's frame) or the sound leaves through a media element. It can also cut the
+     sound at any other time, often right after a start, and may need seconds to switch its audio on.
+     So the audio clock is watched. A start that is cut short is made again, each time by another way out:
+     0 straight out with the quiet loop beside it, 1 straight out alone, 2 through a media element. */
   const apple = 'GestureEvent' in window && navigator.maxTouchPoints > 1;
-  const barred = () => navigator.audioSession?.type !== 'playback' || !CSS.supports('text-wrap', 'balance'); /* came with 17.5 */
+  let way = null,
+    hit = -1e9 /* the last tap that asked for sound */,
+    at = -1e9 /* the last start, by a tap or by the app */,
+    rose = -1e9 /* its first sound */,
+    hid = -1e9 /* the screen went off */,
+    born = -1e9 /* this context was made */,
+    cutAt = -1e9 /* it last stopped running */,
+    seenC = 0 /* the audio clock, and when it was last seen moving */,
+    seenT = 0,
+    ran = false /* it has moved since the last start */,
+    heard = false /* and the page knows */,
+    lost = false /* the phone keeps the sound off, only a tap helps */,
+    own = false /* put to sleep by the app or by a person */,
+    beaten = false /* the way through a media element has failed too */,
+    tries = 0,
+    patience = 0,
+    pend = 0,
+    quick = 0,
+    due = 0;
+  const stamp = () => performance.now(),
+    wanted = () => playing || !!cue,
+    /* too soon for a person to have pressed pause */
+    early = () => stamp() - (document.hidden ? hid : Math.max(hit, rose)) < 1500,
+    barred = () =>
+      navigator.audioSession?.type !== 'playback' ||
+      !CSS.supports('text-wrap', 'balance') /* came with 17.5 */,
+    usual = () => (apple && (S.far || barred()) ? 2 : 0);
+  const still = () => {
+    const c = ctx.currentTime;
+    if (c !== seenC) {
+      seenC = c;
+      seenT = stamp();
+      if (!ran) rose = seenT;
+      ran = true;
+    }
+    return stamp() - seenT;
+  };
+  const note = s =>
+    jot(
+      [
+        s,
+        ctx ? ctx.state + ' ' + ctx.currentTime.toFixed(1) : 'no context',
+        'phone ' + (navigator.audioSession?.state || '?'),
+        'loop ' + (!keep || keep.paused ? 'off' : keep.currentTime.toFixed(1)),
+        'way ' + way + (aimed && aimed === sink ? (spk.paused ? ' el off' : ' el on') : ''),
+        document.hidden ? 'dark' : '',
+      ].join(' | '),
+    );
   const aim = n => {
     if (n === aimed) return;
     lim.disconnect();
     lim.connect((aimed = n));
   };
   function detour() {
-    if (!spk) {
+    if (!sink) {
       sink = ctx.createMediaStreamDestination();
-      spk = new Audio();
+      spk ||= new Audio();
       spk.srcObject = sink.stream;
     }
+    const s = sink,
+      plain = () => s === sink && aim(ctx.destination);
     aim(sink);
     spk.play().catch(e => {
-      aim(ctx.destination);
-      if (e.name === 'NotAllowedError') addEventListener('touchend', again, { once: true, passive: true }); /* it wants a tap */
+      plain();
+      if (e.name === 'NotAllowedError') addEventListener('touchend', bare, { passive: true }); /* it wants a tap */
     });
-    setTimeout(() => spk.readyState < 2 && aim(ctx.destination), 2000);
+    setTimeout(() => spk.readyState < 2 && plain(), 2000);
   }
-  const again = () => (playing || cue) && start();
+  /* a tap beside the buttons, which see to the sound themselves */
+  function bare(e) {
+    if (e.target.closest?.('button, a, input')) return;
+    removeEventListener('touchend', bare);
+    if (wanted()) unlock();
+  }
+  function start(ms = 4400) {
+    at = seenT = stamp();
+    seenC = ctx.currentTime;
+    ran = heard = lost = own = false;
+    patience = ms;
+    if (way === 1) keep && keep.pause();
+    if (way !== 2) spk && spk.pause();
+    if (ctx.state !== 'running') ctx.resume().catch(() => {});
+    if (way !== 1) anchor();
+    if (!apple) return;
+    way === 2 ? detour() : aim(ctx.destination);
+    clearInterval(quick);
+    quick = setInterval(() => {
+      mind();
+      if (stamp() - at > 15000) clearInterval(quick);
+    }, 250);
+  }
+  /* is the sound that was asked for really there? */
+  function mind() {
+    const gone = still(),
+      n = stamp();
+    if (!apple || own || !wanted()) return;
+    if (ctx.state === 'running' && gone < 900) {
+      if (!ran || heard) return;
+      heard = true;
+      lost = false;
+      note('sound');
+      watch();
+      return;
+    }
+    if (lost || pend || (!ran && n - at < patience)) return;
+    heard = false;
+    /* with the screen off only what the lock itself has cut: later on the sound may belong to a call or another app */
+    if (document.hidden ? !tries && n - hid < 3000 : tries < 3 && n - hit < 9000) {
+      pend = setTimeout(again, 350);
+      watch();
+    } else giveUp();
+  }
+  function giveUp() {
+    if (tries && !document.hidden) way = usual();
+    lost = true;
+    note('gave up');
+    watch('lost');
+  }
+  function again() {
+    pend = 0;
+    const says = ctx.state === 'running',
+      fresh = !document.hidden && navigator.userActivation?.isActive; /* a new context needs a recent tap */
+    if (!wanted() || (says && still() < 300)) return;
+    if (says && !fresh) return giveUp(); /* its clock stands still, and starting it again would do nothing */
+    let anew = says || !ran || stamp() - hit > 2500; /* after a slow start this is the last chance for a new one */
+    if ((tries++ || (way === 2 && !S.far)) && !document.hidden) {
+      if (way === 2) {
+        beaten = true;
+        S.far = false;
+        save();
+      }
+      way = (way + 1) % 3;
+      anew = true;
+    }
+    if (anew && fresh) renew();
+    start(3000);
+    note('again ' + tries);
+  }
+  /* start over with a new context in place of the one the phone has let go of. Needs a recent tap */
+  function renew() {
+    const old = ctx,
+      v = timerG.gain.value;
+    old.onstatechange = null;
+    sink = tone = hum = cue = bellBuf = null;
+    bellKey = '';
+    strikes = [];
+    preview = [];
+    layers.clear();
+    busy = 4;
+    init();
+    old.close().catch(() => {});
+    timerG.gain.value = v;
+    if (playing) {
+      to(mixG.gain, lvl, 0.3);
+      apply();
+    }
+    if (T.end) T.book();
+    note('new context');
+  }
+  /* a pause that came from outside the page: a person's, or the phone's own. Since WebKit 2.54 (iOS 27) the browser
+     presses the page's pause button too whenever the phone takes the sound away */
+  function asked(pause) {
+    const n = stamp(),
+      c = ctx && ctx.currentTime,
+      soon = early();
+    note('pause from outside');
+    if (!apple || !wanted() || n - Math.max(hit, at, hid) > 8000) return pause();
+    setTimeout(() => {
+      if (!wanted()) return;
+      if (cutAt >= n || ctx.state !== 'running' || ctx.currentTime - c < 0.1) mind();
+      else if (!soon) pause();
+    }, 300);
+  }
   /* the screen went off: note where the audio clock stood */
   function away() {
-    const ran = ctx && (ctx.state === 'running' || performance.now() - cutAt < 1000);
-    dark = apple && ran && (playing || cue) ? { at: ctx.currentTime, t: Date.now(), way: aimed } : null;
+    hid = stamp();
+    tries = 0;
+    due = 5000;
+    if (!ctx) return;
+    note('screen off');
+    const on = ctx.state === 'running' || hid - cutAt < 1000;
+    dark = apple && on && wanted() ? { at: ctx.currentTime, t: Date.now(), far: aimed === sink } : null;
   }
   /* the screen is back: start whatever the phone stopped, and tell if the sound had ended right when the screen went off */
   function home() {
-    if (!ctx || !(playing || cue)) return '';
+    if (!ctx || !wanted()) return '';
     const d = dark,
-      cut = d && Date.now() - d.t > 5000 && ctx.currentTime - d.at < 1;
+      more = d ? ctx.currentTime - d.at : 0,
+      cut = d && Date.now() - d.t > 5000 && more < 1;
     dark = null;
-    if (cut) S.detour = true;
-    if (apple || ctx.state !== 'running') start(); /* elsewhere, leave another app's music alone */
-    return cut ? (d.way === sink ? 'both' : 'first') : '';
-  }
-  function start() {
-    if (ctx.state !== 'running') ctx.resume().catch(() => {});
-    anchor();
-    if (apple && (S.detour || barred())) detour();
+    note('screen on');
+    if (cut) {
+      beaten ||= d.far;
+      S.far = false;
+      way = beaten && !barred() ? 0 : 2;
+    } else if (d && d.far && more > 30) S.far = true;
+    const over = T.end && !T.remain(); /* the timer ran out meanwhile */
+    if (!over && (apple || ctx.state !== 'running')) {
+      const off = ctx.state !== 'running'; /* elsewhere, leave another app's music alone */
+      if (off) hit = stamp(); /* as good as a tap: made again if it is cut short */
+      start(1200);
+      lost = off;
+    }
+    return cut ? (beaten ? 'both' : 'first') : '';
   }
 
   /* a quiet looping media element: keeps older iPhones on the media channel and gives the lock screen something to control */
+  let loop = '';
   function anchor() {
-    if (!keep)
+    if (!loop)
       try {
         const n = 8000 * 12,
           b = new Uint8Array(44 + n).fill(128),
@@ -2138,12 +2347,15 @@ const A = (() => {
         w(36, 'data');
         d.setUint32(40, n, true);
         for (let i = 44; i < b.length; i++) b[i] = 128 + (i % 97 === 0 ? 1 : 0);
-        keep = new Audio(URL.createObjectURL(new Blob([b], { type: 'audio/wav' })));
-        keep.loop = true;
-        keep.setAttribute('playsinline', '');
+        loop = URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
       } catch (_) {
         return;
       }
+    if (!keep) {
+      keep = new Audio(loop);
+      keep.loop = true;
+      keep.setAttribute('playsinline', '');
+    }
     keep.play()?.catch?.(() => {});
   }
 
@@ -2151,7 +2363,20 @@ const A = (() => {
   function unlock() {
     if (!AC) return false;
     if (!ctx) init();
+    else if (
+      apple &&
+      !document.hidden &&
+      stamp() - born > 1500 &&
+      navigator.userActivation?.isActive !== false &&
+      (lost || ctx.state === 'interrupted' || (ctx.state === 'running' && still() > 900))
+    )
+      renew();
+    if (apple && !spk) (spk = new Audio()).load(); /* prepared inside a tap, it may start later on without one */
     busy = Math.max(busy, ctx.currentTime + 4);
+    hit = stamp();
+    tries = 0;
+    clearTimeout(pend);
+    pend = 0;
     start();
     return true;
   }
@@ -2293,7 +2518,7 @@ const A = (() => {
     bellBuf = null;
     if (!k) return;
     bell(myBell()).then(b => {
-      if (k !== bellKey) return;
+      if (k !== bellKey || bellBuf) return;
       bellBuf = b;
       next = ctx.currentTime + (wait ? S.bell.every : 0.12);
       pump();
@@ -2322,16 +2547,20 @@ const A = (() => {
   }
   function play(level = 1, tc = 0.4) {
     if (!unlock()) return false;
+    note('play');
     gen++;
     playing = true;
-    to(mixG.gain, level, tc);
+    to(mixG.gain, (lvl = level), tc);
     apply();
     watch();
     return true;
   }
   function stop(tc = 0.22) {
     if (!ctx) return;
-    playing = false;
+    note('stop');
+    playing = lost = false;
+    clearTimeout(pend);
+    pend = 0;
     const g = ++gen;
     to(mixG.gain, 0, tc);
     busy = Math.max(busy, ctx.currentTime + tc * 6);
@@ -2561,8 +2790,9 @@ const A = (() => {
   const a1 = d => Math.min(0.8, d * 0.2);
   /* the user's own bell inside a session */
   function cueBell(t, v = 1) {
+    const c = ctx;
     bell(myBell()).then(b => {
-      if (!ctx || t < ctx.currentTime - 0.5) return;
+      if (ctx !== c || t < ctx.currentTime - 0.5) return;
       const o = ring(b, t, 1.1 * Math.max(0.35, S.bell.vol) ** 2 * v, cue ? cue.g : fx);
       cue && cue.bells.push(o);
       busy = Math.max(busy, t + b.duration);
@@ -2583,7 +2813,14 @@ const A = (() => {
     if (!ctx) return;
     pump();
     T.check();
-    if (!playing && !cue && ctx.state === 'running' && ctx.currentTime > busy + 0.5) {
+    mind();
+    if (document.hidden && wanted() && stamp() - hid > due) {
+      due *= 2;
+      note('screen still off');
+    }
+    /* an iPhone takes long to switch its audio on again, so stay ready for a minute after a pause */
+    if (!wanted() && ctx.state === 'running' && ctx.currentTime > busy + (apple && !document.hidden ? 60 : 0.5)) {
+      own = true;
       ctx.suspend();
       keep && keep.pause();
       spk && spk.pause();
@@ -2605,6 +2842,8 @@ const A = (() => {
     unlock,
     away,
     home,
+    asked,
+    note,
     play,
     stop,
     apply,
@@ -2623,7 +2862,7 @@ const A = (() => {
     prepare,
     pump,
     level: (v, tc = 0.4) => {
-      if (ctx && playing) to(mixG.gain, v, tc);
+      if (ctx && playing) to(mixG.gain, (lvl = v), tc);
     },
     hushBell: v => {
       muteBell = v;
@@ -2638,6 +2877,14 @@ const A = (() => {
     },
     get playing() {
       return playing;
+    },
+    /* the sound is wanted but gone, and the app has stopped trying */
+    get lost() {
+      return apple ? lost : !!ctx && ctx.state !== 'running';
+    },
+    /* the phone is still switching its audio on */
+    get slow() {
+      return apple && playing && !heard && !lost && (tries > 0 || stamp() - at > 700);
     },
     get timerG() {
       return timerG;
@@ -3031,14 +3278,18 @@ function syncRanges(r = document) {
 }
 
 /* ----- player bar ----- */
-const stalled = () => A.playing && A.ctx && A.ctx.state !== 'running' && !document.hidden;
+const stalled = () => A.playing && A.lost && !document.hidden;
 function sync() {
   const on = A.playing,
     lost = stalled();
-  $('#pp').innerHTML = ic(on && !lost ? 'pause' : 'play', 26);
-  $('#pp').setAttribute('aria-label', on && !lost ? 'หยุดเสียง' : 'เล่นเสียง');
+  const b = $('#pp'),
+    what = on && !lost ? 'หยุดเสียง' : 'เล่นเสียง';
+  if (b.getAttribute('aria-label') !== what) {
+    b.setAttribute('aria-label', what);
+    b.innerHTML = ic(on && !lost ? 'pause' : 'play', 26);
+  }
   txt($('#pt'), mixName() || 'ยังไม่ได้เลือกเสียง');
-  $('#nPlay').textContent = on ? 'หยุดเสียง' : 'เล่นเสียง';
+  txt($('#nPlay'), what);
   beat();
   media();
 }
@@ -3051,15 +3302,17 @@ function beat() {
     $('#ps'),
     stalled()
       ? 'เสียงถูกขัดจังหวะ แตะเล่นอีกครั้ง'
-      : on
-        ? run
-          ? 'ปิดเองเวลา ' + clock(new Date(T.end))
-          : 'เล่นต่อเนื่อง ไม่ปิดเอง'
-        : left > 0
-          ? 'พักไว้'
-          : hasMix()
-            ? 'แตะเพื่อเล่น'
-            : 'แตะเพื่อเลือกเสียง',
+      : A.slow
+        ? 'กำลังเริ่มเสียง'
+        : on
+          ? run
+            ? 'ปิดเองเวลา ' + clock(new Date(T.end))
+            : 'เล่นต่อเนื่อง ไม่ปิดเอง'
+          : left > 0
+            ? 'พักไว้'
+            : hasMix()
+              ? 'แตะเพื่อเล่น'
+              : 'แตะเพื่อเลือกเสียง',
   );
   txt($('#ptx'), left > 0 ? mmss(left) : S.timer ? S.timer + ' นาที' : 'ไม่ปิด');
   $('#ptimer').classList.toggle('run', run);
@@ -3077,16 +3330,22 @@ const closing = () =>
     : S.timer
       ? `เริ่มนับเมื่อกดเล่น แล้วปิดเองใน ${S.timer} นาที`
       : 'เล่นต่อเนื่องจนกว่าจะกดหยุดเอง';
+let shown = '';
 function media() {
-  const m = navigator.mediaSession;
+  const m = navigator.mediaSession,
+    title = X ? X.p.n : mixName() || 'นิ่ง';
   if (!m || !window.MediaMetadata) return;
   try {
-    const art = $('link[rel=apple-touch-icon]');
-    m.metadata = new MediaMetadata({
-      title: X ? X.p.n : mixName() || 'นิ่ง',
-      artist: 'นิ่ง',
-      artwork: art ? [{ src: art.href, sizes: '180x180', type: 'image/png' }] : [],
-    });
+    if (title !== shown) {
+      /* each new card loads the picture again */
+      const art = $('link[rel=apple-touch-icon]');
+      m.metadata = new MediaMetadata({
+        title,
+        artist: 'นิ่ง',
+        artwork: art ? [{ src: art.href, sizes: '180x180', type: 'image/png' }] : [],
+      });
+      shown = title;
+    }
     m.playbackState = X ? (X.paused ? 'paused' : 'playing') : A.playing ? 'playing' : 'paused';
   } catch (_) {}
 }
@@ -3135,7 +3394,19 @@ T.done = () => {
   if (X && X.over) closeSession(false);
   sync();
 };
-A.on(() => sync());
+/* pause from the lock screen or the headphones */
+const pauseAny = () => (X ? !X.paused && sPause() : pauseMix());
+/* the phone keeps the sound off: a practice waits for it, and the next press on play brings both back */
+function silenced() {
+  if (document.hidden || !A.lost) return;
+  if (X) pauseAny();
+  toast('เครื่องหยุดเสียงไว้ ถ้าเป็นซ้ำ ลองปิดแอปหรือแท็บอื่นที่ใช้เสียง แล้วแตะเล่นอีกครั้ง', 8000);
+}
+A.on(e => {
+  if (e === 'pause') pauseAny();
+  sync();
+  if (e === 'lost') silenced();
+});
 
 /* keep the screen on during practice and on the night screen */
 let lockObj = null,
@@ -3181,7 +3452,7 @@ function nTick() {
   if (!$('#night').classList.contains('done'))
     txt(
       $('#nLeft'),
-      A.playing
+      A.playing && !stalled()
         ? T.end
           ? 'ปิดเสียงใน ' + (T.remain() > 60 ? Math.ceil(T.remain() / 60) + ' นาที' : 'ไม่ถึงนาที')
           : 'เล่นต่อเนื่อง'
@@ -3295,11 +3566,12 @@ function sTick() {
     c = A.ctx;
   if (c && c.state === 'running') {
     const off = c.currentTime - t;
-    if (X.off === null || Math.abs(off - X.off) > 0.5) {
+    if (X.off === null || c !== X.c || Math.abs(off - X.off) > 0.5) {
       if (X.off !== null) {
         A.cueCut();
         A.cueOn();
       }
+      X.c = c;
       X.off = off;
       X.next = X.pl.ev.findIndex(e => e.t >= t - 0.03);
       if (X.next < 0) X.next = X.pl.ev.length;
@@ -3681,11 +3953,19 @@ function openAbout() {
   sheet(
     'วิธีใช้',
     `<h3>ก่อนนอน</h3><ol><li>กดเริ่มในหน้าวันนี้ หรือกดเล่นที่แถบล่าง</li><li>แตะรูปนาฬิกาเพื่อตั้งเวลาปิด เสียงจะค่อยๆ เบาลงจนเงียบ</li><li>แตะรูปพระจันทร์ จอจะดำสนิทและไม่ล็อกเองจนกว่าเสียงจะปิด</li></ol>
-   <h3>บน iPhone</h3><ul><li>เสียงออกได้แม้เปิดโหมดเงียบ ปรับดังเบาด้วยปุ่มข้างเครื่อง</li><li>ปิดจอแล้วเสียงเล่นต่อได้บน iOS 17.5 ขึ้นไป ถ้าเสียงหยุด ให้เปิดใน Safari แทนการเปิดในแอปอื่น หรือใช้หน้าจอพระจันทร์</li><li>เสียบชาร์จไว้เมื่อใช้หน้าจอพระจันทร์ทั้งคืน</li></ul>
+   <h3>บน iPhone</h3><ul><li>เสียงออกได้แม้เปิดโหมดเงียบ ปรับดังเบาด้วยปุ่มข้างเครื่อง</li><li>ปิดจอแล้วเสียงเล่นต่อได้บน iOS 17.5 ขึ้นไป ถ้าเสียงหยุด ให้เปิดใน Safari แทนการเปิดในแอปอื่น หรือใช้หน้าจอพระจันทร์</li><li>เสียบชาร์จไว้เมื่อใช้หน้าจอพระจันทร์ทั้งคืน</li></ul><button class="strike" data-act="log" style="margin-top:10px">เสียงหยุดเอง ดูบันทึก</button>
    <h3>จูนความถี่</h3><p>ลากแป้นหรือแตะตัวเลขแล้วพิมพ์ค่าที่ต้องการ 20–2,000 Hz ละเอียด 0.1 Hz ระฆังและคลื่นความถี่ใช้ค่าเดียวกัน แตะขันเพื่อลองฟัง</p>
    <h3>เรื่องที่ควรรู้</h3><ul><li>การหายใจช้ามีหลักฐานหนักแน่นที่สุดในแอปนี้</li><li>เสียงธรรมชาติช่วยลดความเครียดและความรำคาญได้ในงานทบทวนปี 2021</li><li>ตัวเลขความถี่อย่าง 432 หรือ 528 Hz ยังไม่มีหลักฐานว่าพิเศษกว่าค่าอื่น</li><li>Binaural ช่วยความกังวลได้บ้างในบางงาน แต่เรื่องปรับคลื่นสมองยังไม่ลงตัว</li></ul>${refs([R.lab, R.nat, R.bin2, R.bin, R.bowl, R.noise])}
    <p class="warn">ใช้เพื่อการผ่อนคลาย ไม่ใช่การรักษา หากมีโรคหัวใจ ลมชัก โรคปอด หรือตั้งครรภ์ ปรึกษาแพทย์ก่อนฝึกกลั้นหายใจ</p>
-   <h3>ข้อมูลของคุณ</h3><p>ค่าที่ตั้งและสถิติเก็บอยู่ในเครื่องนี้เท่านั้น ไม่มีการส่งออก</p><button class="strike" data-act="reset" style="margin-top:12px">ล้างค่าและสถิติทั้งหมด</button>`,
+   <h3>ข้อมูลของคุณ</h3><p>ค่าที่ตั้ง สถิติ และบันทึกของเสียงเก็บอยู่ในเครื่องนี้เท่านั้น ไม่มีการส่งออก</p><button class="strike" data-act="reset" style="margin-top:12px">ล้างค่าและสถิติทั้งหมด</button>`,
+  );
+}
+const record = () => [location.host, navigator.userAgent, ...lines].join('\n');
+function openLog() {
+  sheet(
+    'บันทึกของเสียง',
+    `<p class="mute" style="margin:4px 0 14px">จดว่าเสียงเริ่ม หยุด หรือถูกเครื่องตัดตอนไหน เก็บในเครื่องนี้เท่านั้น ไม่ส่งไปที่ใดเอง ถ้าเสียงหยุดเอง ให้คัดลอกแล้วส่งให้ผู้ดูแลแอป</p><pre id="log">${esc(record())}</pre>`,
+    `<button class="go" data-act="copylog">คัดลอก</button>`,
   );
 }
 
@@ -3943,6 +4223,17 @@ document.addEventListener(
 const setSw = (b, v) => b.setAttribute('aria-checked', v);
 const ACT = {
   about: openAbout,
+  log: openLog,
+  copylog: async b => {
+    let ok = true;
+    try {
+      await navigator.clipboard.writeText(record());
+    } catch (_) {
+      getSelection().selectAllChildren($('#log'));
+      ok = document.execCommand('copy');
+    }
+    b.textContent = ok ? 'คัดลอกแล้ว' : 'กดค้างที่ข้อความแล้วเลือกคัดลอก';
+  },
   close: () => dlg.close(),
   timer: openTimer,
   save: openSave,
@@ -4107,6 +4398,8 @@ const ACT = {
       opt: {},
     });
     flush();
+    lines = [];
+    keepLog();
     dlg.close();
     go('today');
     sync();
@@ -4268,6 +4561,7 @@ function back() {
   if (document.hidden) {
     A.away();
     flush();
+    keepLog();
     A.pump();
     sTick();
     return;
@@ -4275,17 +4569,18 @@ function back() {
   if (lockWant) wake(true);
   if (A.playing || (X && !X.paused && !X.over)) {
     const cut = A.home();
+    if (X) setTimeout(silenced, 1500); /* no sound by then */
+    T.check();
     if (cut) {
       save();
       toast(
         cut === 'first'
-          ? 'เสียงหยุดตอนปิดจอ เปลี่ยนวิธีเล่นให้แล้ว แตะหน้าจอหนึ่งครั้ง แล้วลองปิดจออีกที'
+          ? `เสียงหยุดตอนปิดจอ เปลี่ยนวิธีเล่นให้แล้ว ${A.playing || X ? 'แตะหน้าจอหนึ่งครั้ง' : 'กดเล่น'} แล้วลองปิดจออีกที`
           : 'เสียงยังหยุดเมื่อปิดจอ ลองเปิดใน Safari หรือแตะรูปพระจันทร์ให้จอมืดแทน',
         8000,
       );
     }
   }
-  T.check();
   if (X) sTick();
   else if (tab === 'today' && !nightOn) rToday();
   sync();
@@ -4300,8 +4595,15 @@ addEventListener('resize', () => {
 });
 if (navigator.mediaSession)
   for (const [a, f] of [
-    ['play', () => (X ? X.paused && sPause() : playMix())],
-    ['pause', () => (X ? !X.paused && sPause() : pauseMix())],
+    [
+      'play',
+      () => {
+        A.note('play from outside');
+        if (X) X.paused && sPause();
+        else if (!A.playing || A.lost) playMix(); /* the phone presses it too, when it gives the sound back */
+      },
+    ],
+    ['pause', () => A.asked(pauseAny)],
     ['stop', () => (X ? closeSession(false) : pauseMix())],
   ])
     try {
@@ -4322,6 +4624,9 @@ document.fonts?.ready.then(() => {
   kick();
 });
 setTimeout(() => A.prepare(), 700);
+const wantLog = () => location.hash === '#log' && openLog();
+addEventListener('hashchange', wantLog);
+depth() ? addEventListener('popstate', wantLog, { once: true }) : wantLog(); /* after the step back of a reload */
 
 /* after the first visit the app opens without a connection too, see sw.js */
 if (navigator.serviceWorker)

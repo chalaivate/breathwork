@@ -1126,6 +1126,15 @@ dialog::backdrop {
 .refs a {
   padding: 6px 0;
 }
+#log {
+  margin: 0;
+  font:
+    12px/1.6 ui-monospace,
+    Menlo,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .warn {
   background: #3a1a10;
   color: #ffd9c5;
