@@ -2,6 +2,10 @@
 @font-face{font-family:"LINE Seed Sans TH";font-weight:250;font-display:swap;src:url(fonts/seed-250.woff2) format("woff2")}
 @font-face{font-family:"LINE Seed Sans TH";font-weight:400;font-display:swap;src:url(fonts/seed-400.woff2) format("woff2")}
 @font-face{font-family:"LINE Seed Sans TH";font-weight:700;font-display:swap;src:url(fonts/seed-700.woff2) format("woff2")}
+/* app.js fills the page in. Until then nothing is drawn, or the first screen would show empty and then jump */
+html:not(.ready) body {
+  visibility: hidden;
+}
 :root {
   color-scheme: dark;
   --bg: #0d070c;

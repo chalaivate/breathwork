@@ -4316,6 +4316,7 @@ buildSound();
 go('today');
 syncSound();
 sync();
+root.classList.add('ready');
 document.fonts?.ready.then(() => {
   syncF();
   kick();
