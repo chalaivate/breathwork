@@ -3400,7 +3400,7 @@ const pauseAny = () => (X ? !X.paused && sPause() : pauseMix());
 function silenced() {
   if (document.hidden || !A.lost) return;
   if (X) pauseAny();
-  toast('เครื่องหยุดเสียงไว้ ถ้าเป็นซ้ำ ลองปิดแอปหรือแท็บอื่นที่ใช้เสียง แล้วแตะเล่นอีกครั้ง', 8000);
+  toast('เครื่องหยุดเสียงไว้ ถ้าเป็นซ้ำ ลองปิดแอปหรือแท็บ\u200bอื่นที่ใช้เสียง แล้วแตะเล่นอีกครั้ง', 8000);
 }
 A.on(e => {
   if (e === 'pause') pauseAny();
