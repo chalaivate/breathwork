@@ -1228,7 +1228,500 @@ function DSP() {
     }
     return c;
   };
-  return { SR, texture, textures: Object.keys(nature), bell, ease, bellKinds: Object.keys(bells) };
+
+  /* ----- what the live mix and the sound file below have in common ----- */
+  /* loudness of the harmonics of a tone, from pure to warm */
+  const harm = w => [1, 0.52 * w, 0.3 * w, 0.17 * w, 0.1 * w, 0.06 * w];
+  const fold = (f, lo) => {
+    while (f < lo) f *= 2;
+    while (f >= lo * 2) f /= 2;
+    return f;
+  };
+  /* the air of a breath: 5 seconds of soft noise that repeat without a seam. Tuned by ear at 48 kHz */
+  function breath(sr) {
+    const n = sr * 5,
+      m = 2000,
+      d = buf(n),
+      up = 48000 / sr,
+      one = (a, g) => [a ** up, ((g * (1 - a ** up)) / (1 - a)) * Math.sqrt(1 / up)],
+      [ka, ga] = one(0.997, 0.03),
+      [kc, gc] = one(0.96, 0.12),
+      [ke, ge] = one(0.72, 0.3);
+    let a = 0,
+      c = 0,
+      e = 0;
+    for (let i = 0; i < n; i++) {
+      const w = Math.random() * 2 - 1;
+      a = ka * a + w * ga;
+      c = kc * c + w * gc;
+      e = ke * e + w * ge;
+      d[i] = (a + c + e) * 0.42;
+    }
+    for (let i = 0; i < m; i++) d[i] = (d[i] * i) / m + d[n - m + i] * (1 - i / m);
+    return d.subarray(0, n - m);
+  }
+  function drum() {
+    const d = buf(SR * 0.7);
+    let ph = 0;
+    for (let i = 0; i < d.length; i++) {
+      const t = i / SR;
+      ph += (TAU * (92 + 46 * Math.exp(-t * 26))) / SR;
+      d[i] =
+        (Math.sin(ph) * Math.exp(-t * 8) * 0.6 +
+          Math.sin(ph * 1.59) * Math.exp(-t * 13) * 0.25 +
+          (Math.random() * 2 - 1) * Math.exp(-t * 90) * 0.22) *
+        Math.min(1, i / 60);
+    }
+    return d;
+  }
+  /* the guide sound for one phase of breath: the pitch glides from f[0] to f[1],
+     the loudness goes in straight lines through g, [seconds, level]. v is the volume, hz the tuning */
+  function guide(type, x, v, hz) {
+    const d = x.len,
+      inn = x.k === 'in' || x.k === 'sip';
+    if (type === 'air') {
+      const G = 1.9 * v * (x.soft ? 0.28 : 1);
+      if (inn)
+        return {
+          f: x.k === 'sip' ? [1150, 2100] : [460, 1500],
+          g: [
+            [0, 0],
+            [d * 0.62, G * 0.92],
+            [d - 0.03, 0],
+          ],
+        };
+      if (x.k === 'out')
+        return {
+          f: [1350, 340],
+          g: [
+            [0, 0],
+            [Math.min(0.7, d * 0.24), G],
+            [d * 0.6, G * 0.5],
+            [d - 0.03, 0],
+          ],
+        };
+    }
+    if (type === 'tone') {
+      const b = fold(hz, 150),
+        G = 0.2 * v * ease(b * 1.2),
+        pitch = lung => b * (1 + 0.5 * lung);
+      if (inn)
+        return {
+          f: [pitch(x.from), pitch(x.end)],
+          g: [
+            [0, x.from > 0.05 ? G * 0.6 : 0],
+            [d * 0.7, G],
+            [d, G * 0.6],
+          ],
+        };
+      if (x.k === 'hold')
+        return {
+          f: [pitch(x.from), pitch(x.from)],
+          g: [
+            [0, G * 0.6],
+            [Math.min(1.2, d * 0.3), G * 0.28],
+            [d, G * 0.28],
+          ],
+        };
+      if (x.k === 'out')
+        return {
+          f: [pitch(x.from), b],
+          g: [
+            [0, G * 0.5],
+            [Math.min(0.8, d * 0.2), G],
+            [d - 0.03, 0],
+          ],
+        };
+    }
+    return null;
+  }
+  /* the strikes that go with one phase: [seconds, which, level] */
+  function taps(type, x, v, hz, drums) {
+    const l = [],
+      soft = x.k === 'hold' || x.k === 'rest';
+    if (drums) for (let b = 0; b < x.s; b++) l.push([(b * x.len) / x.s, 'drum', 1.5 * v * (b ? 0.6 : 1)]);
+    if (type === 'bell' && x.len > 0.9) l.push([0, small(hz, x.k), 1.25 * v * (soft ? 0.4 : 1)]);
+    return l;
+  }
+  const small = (hz, k) =>
+    `bowl|${(fold(hz, 264) * (k === 'out' ? 2 / 3 : k === 'hold' || k === 'rest' ? 1.5 : 1)).toFixed(1)}|0.6`;
+  /* a WAV file of n frames starts like this */
+  function riff(n, rate, ch) {
+    const d = new DataView(new ArrayBuffer(44)),
+      size = n * ch * 2,
+      w = (o, t) => [...t].forEach((c, i) => d.setUint8(o + i, c.charCodeAt(0)));
+    w(0, 'RIFF');
+    d.setUint32(4, 36 + size, true);
+    w(8, 'WAVEfmt ');
+    d.setUint32(16, 16, true);
+    d.setUint16(20, 1, true);
+    d.setUint16(22, ch, true);
+    d.setUint32(24, rate, true);
+    d.setUint32(28, rate * ch * 2, true);
+    d.setUint16(32, ch * 2, true);
+    d.setUint16(34, 16, true);
+    w(36, 'data');
+    d.setUint32(40, size, true);
+    return d.buffer;
+  }
+
+  /* ----- the programme as a sound file -----
+     Nothing plays on as steadily on an iPhone as a plain sound file, so there the app mixes a stretch of the programme
+     ahead of time: the layers, the strikes, the guide sound of every breath and the fade of the sleep timer.
+     Times are seconds on the programme's own clock. q, the programme:
+       nat {name: gain}    tone {f, split, thick, warm, pulse, beat, g}    bell {k, every, from, g}
+       lv [level, [when, level, time constant], ...], the volume of those three    end, fade: the sleep timer
+       cue {type, v, f, drum, z, ev}, the breaths, which begin at z    hits [[when, which, level], ...]
+     o, the stretch:
+       from, to    own [a, b]: the breaths and strikes that begin in it; earlier strikes ring on
+       all, inn, out [a, b]: the whole fades in, the layers fade in, the layers fade out
+     Gives the file and its loudness without the nature sounds, a value for each STEP seconds. */
+  const B = 2048,
+    STEP = B / SR,
+    loops = new Map(),
+    strokes = new Map();
+  const kept = (m, room, k, make) => {
+    let v = m.get(k);
+    if (v) m.delete(k);
+    else v = make();
+    m.set(k, v);
+    for (const old of m.keys()) {
+      if (m.size <= room) break;
+      m.delete(old);
+    }
+    return v;
+  };
+  const loopOf = (k, room = 5) => kept(loops, Math.max(5, room), k, () => texture(k)),
+    strokeOf = k =>
+      kept(strokes, 12, k, () => {
+        if (k === 'drum') {
+          const d = drum();
+          return [d, d];
+        }
+        const [t, f, s] = k.split('|');
+        return bell(t, +f, +s, SR);
+      });
+  let air = null;
+  /* get the slow parts ready */
+  const warm = (nat, bells) => {
+    for (const k of nat) loopOf(k, nat.length);
+    for (const k of bells) strokeOf(k);
+    air ||= breath(SR);
+    return [];
+  };
+  const TN = 4096;
+  const table = (a, f) => {
+    const t = buf(TN + 1);
+    a.forEach((g, h) => {
+      if (f * (h + 1) < SR * 0.48) for (let i = 0; i <= TN; i++) t[i] += g * Math.sin((TAU * (h + 1) * i) / TN);
+    });
+    return t;
+  };
+  /* the same curve as the limiter of the live mix, a Web Audio compressor (-8 dB, knee 6, ratio 14), with its make-up gain */
+  const curve = (() => {
+    const db = x => 20 * Math.log10(x),
+      lin = x => 10 ** (x / 20),
+      t0 = lin(-8),
+      t1 = lin(-2),
+      knee = (x, k) => (x < t0 ? x : t0 + (1 - Math.exp(-k * (x - t0))) / k);
+    let lo = 0.1,
+      hi = 10000,
+      k = 5;
+    for (let i = 0; i < 15; i++) {
+      const slope = (db(knee(t1 * 1.001, k)) - db(knee(t1, k))) / db(1.001);
+      if (slope < 1 / 14) hi = k;
+      else lo = k;
+      k = Math.sqrt(lo * hi);
+    }
+    const y1 = db(knee(t1, k)),
+      f = x => (x < t1 ? knee(x, k) : lin(y1 + (db(x) + 2) / 14)),
+      up = (1 / f(1)) ** 0.6;
+    return { t0, up, gain: x => (x < t0 ? 1 : f(x) / x) };
+  })();
+
+  function mix(q, o) {
+    const { from, to } = o,
+      n = Math.round((to - from) * SR),
+      [c0, c1] = o.own,
+      L = buf(B),
+      R = buf(B),
+      X = buf(B),
+      Y = buf(B),
+      part = B * 256,
+      out = new Int16Array(part * 2),
+      files = [riff(n, SR, 2)],
+      loud = buf(Math.ceil(n / B)),
+      ramp = (p, r) => clamp((p - r[0]) / (r[1] - r[0]), 0, 1);
+    const names = Object.keys(q.nat),
+      nat = names.map(k => {
+        const [l, r] = loopOf(k, names.length);
+        return { l, r, g: q.nat[k], i: Math.floor(Math.random() * l.length) };
+      });
+    const level = p => {
+      let v = q.lv[0];
+      for (let i = 1; i < q.lv.length && q.lv[i][0] <= p; i++) {
+        const [t, w, tc] = q.lv[i],
+          e = Math.min(p, q.lv[i + 1]?.[0] ?? p);
+        v = w + (v - w) * Math.exp((t - e) / tc);
+      }
+      return v;
+    };
+    const timer = p => (q.end == null ? 1 : p >= q.end ? 0 : Math.min(1, (q.end - p) / q.fade) ** 1.8),
+      rise = p => (o.inn ? Math.sin((Math.PI / 2) * ramp(p, o.inn)) : 1),
+      fall = p => (o.out ? Math.cos((Math.PI / 2) * ramp(p, o.out)) : 1);
+
+    /* strikes that begin in this stretch, and those still ringing */
+    const strikes = [],
+      hit = (t, k, g, mixed) => {
+        if (t >= c1 - 0.01 || t >= to || t < from - 30) return;
+        const [l, r] = strokeOf(k);
+        if (t + l.length / SR > from)
+          strikes.push({ i: Math.round((t - from) * SR), l, r, g, mixed, old: t < c0 - 0.01 });
+      };
+    for (const [t, k, g] of q.hits) hit(t, k, g);
+    if (q.bell) {
+      const { k, every, from: t0, g } = q.bell;
+      for (let t = t0 + Math.max(0, Math.ceil((from - 30 - t0) / every)) * every; t < to; t += every)
+        hit(t, k, g, true);
+    }
+    const cue = q.cue,
+      voices = [];
+    for (const { t, x } of cue ? cue.ev : []) {
+      const s = cue.z + t;
+      if (s >= to || s < from - 60) continue;
+      for (const [dt, k, g] of taps(cue.type, x, cue.v, cue.f, cue.drum)) hit(s + dt, k, g);
+      if (s < c0 - 0.01 || s >= c1 - 0.01 || s + x.len <= from) continue;
+      const w = guide(cue.type, x, cue.v, cue.f);
+      if (w) voices.push({ ...w, i: Math.round((s - from) * SR), n: Math.round(x.len * SR), d: x.len });
+    }
+    strikes.sort((a, b) => a.i - b.i);
+    let s0 = 0,
+      v0 = 0;
+
+    const tn = q.tone,
+      tt = tn && table(harm(tn.warm), tn.f),
+      step = tn && [tn.f, tn.f + tn.split, tn.f + 0.11, tn.f - 0.13].map(f => f / SR),
+      ph = tn && step.map(s => (s * SR * from) % 1),
+      am = p =>
+        (tn.pulse ? 0.56 + 0.42 * Math.sin(TAU * tn.beat * p) : 1) + (tn.thick ? 0.16 * Math.sin(TAU * 0.055 * p) : 0);
+
+    air ||= breath(SR);
+    const vt = cue && cue.type === 'tone' ? table(harm(0.35), 450) : null,
+      along = (g, t) => {
+        let i = 1;
+        while (i < g.length - 1 && g[i][0] <= t) i++;
+        const [a, x] = g[i - 1],
+          [b, y] = g[i];
+        return t >= b ? y : x + ((y - x) * (t - a)) / (b - a);
+      };
+    let ai = Math.floor(Math.random() * air.length),
+      s1 = 0,
+      s2 = 0,
+      vp = 0;
+    /* one breath, samples a to b of this block */
+    const voice = (v, i0, a, b) => {
+      const ln = Math.log(v.f[1] / v.f[0]) / v.d;
+      let t = (i0 + a - v.i) / SR,
+        g = along(v.g, t),
+        f = v.f[0] * Math.exp(ln * t);
+      for (let i = a; i < b;) {
+        const m = Math.min(32, b - i);
+        t += m / SR;
+        const g1 = along(v.g, t),
+          f1 = v.f[0] * Math.exp(ln * t),
+          dg = (g1 - g) / m;
+        if (vt) {
+          let inc = f / SR;
+          const di = (f1 - f) / SR / m;
+          for (let e = i + m; i < e; i++) {
+            const x = vp * TN,
+              j = x | 0,
+              y = (vt[j] + (vt[j + 1] - vt[j]) * (x - j)) * g;
+            X[i] += y;
+            Y[i] += y;
+            g += dg;
+            vp += inc;
+            inc += di;
+            if (vp >= 1) vp--;
+          }
+        } else {
+          const w = Math.tan((Math.PI * f) / SR),
+            k = 1 / 0.75,
+            a1 = 1 / (1 + w * (w + k)),
+            a2 = w * a1,
+            a3 = w * a2;
+          for (let e = i + m; i < e; i++) {
+            const v3 = air[ai] - s2,
+              v1 = a1 * s1 + a2 * v3,
+              v2 = s2 + a2 * s1 + a3 * v3,
+              y = v1 * k * g;
+            s1 = 2 * v1 - s1;
+            s2 = 2 * v2 - s2;
+            X[i] += y;
+            Y[i] += y;
+            g += dg;
+            if (++ai >= air.length) ai = 0;
+          }
+        }
+        g = g1;
+        f = f1;
+      }
+    };
+
+    /* the limiter: quick to give way, slow to come back */
+    let squeeze = 1;
+    const fast = 1 - Math.exp(-64 / SR / 0.004),
+      slow = 1 - Math.exp(-64 / SR / 0.3);
+
+    let used = 0;
+    for (let i0 = 0, j = 0; i0 < n; i0 += B, j++) {
+      const m = Math.min(B, n - i0),
+        p0 = from + i0 / SR,
+        p1 = from + (i0 + m) / SR,
+        r0 = rise(p0),
+        r1 = rise(p1),
+        f0 = fall(p0),
+        f1 = fall(p1),
+        m0 = level(p0) * timer(p0),
+        m1 = level(p1) * timer(p1),
+        g0 = m0 * r0 * f0,
+        g1 = m1 * r1 * f1,
+        still = g0 < 1e-5 && g1 < 1e-5;
+      L.fill(0);
+      R.fill(0);
+      X.fill(0);
+      Y.fill(0);
+      for (const l of nat) {
+        const len = l.l.length;
+        if (still) {
+          l.i = (l.i + m) % len;
+          continue;
+        }
+        const dg = ((g1 - g0) * l.g) / m;
+        let g = g0 * l.g;
+        for (let i = 0; i < m;) {
+          const e = Math.min(m, i + len - l.i),
+            a = l.l,
+            b = l.r;
+          let k = l.i;
+          for (; i < e; i++, k++) {
+            L[i] += a[k] * g;
+            R[i] += b[k] * g;
+            g += dg;
+          }
+          l.i = k >= len ? 0 : k;
+        }
+      }
+      if (tn && !still) {
+        let a = am(p0) * g0 * tn.g;
+        for (let i = 0; i < m;) {
+          const e = Math.min(m, i + 64),
+            u = e / m,
+            z = am(p0 + e / SR) * (g0 + (g1 - g0) * u) * tn.g,
+            da = (z - a) / (e - i);
+          for (; i < e; i++) {
+            let x = ph[0] * TN,
+              k = x | 0,
+              l = tt[k] + (tt[k + 1] - tt[k]) * (x - k);
+            x = ph[1] * TN;
+            k = x | 0;
+            let r = tt[k] + (tt[k + 1] - tt[k]) * (x - k);
+            if (tn.thick) {
+              x = ph[2] * TN;
+              k = x | 0;
+              l += (tt[k] + (tt[k + 1] - tt[k]) * (x - k)) * tn.thick;
+              x = ph[3] * TN;
+              k = x | 0;
+              r += (tt[k] + (tt[k + 1] - tt[k]) * (x - k)) * tn.thick;
+              if ((ph[2] += step[2]) >= 1) ph[2]--;
+              if ((ph[3] += step[3]) >= 1) ph[3]--;
+            }
+            X[i] += l * a;
+            Y[i] += r * a;
+            a += da;
+            if ((ph[0] += step[0]) >= 1) ph[0]--;
+            if ((ph[1] += step[1]) >= 1) ph[1]--;
+          }
+          a = z;
+        }
+      }
+      while (s0 < strikes.length && strikes[s0].i + strikes[s0].l.length <= i0) s0++;
+      for (let h = s0; h < strikes.length && strikes[h].i < i0 + m; h++) {
+        const s = strikes[h],
+          a = Math.max(0, s.i - i0),
+          b = Math.min(m, s.i + s.l.length - i0);
+        if (b <= a) continue;
+        const h0 = s.g * (s.old ? r0 : 1) * f0 * (s.mixed ? m0 : 1),
+          h1 = s.g * (s.old ? r1 : 1) * f1 * (s.mixed ? m1 : 1),
+          dg = (h1 - h0) / m;
+        let g = h0 + dg * a;
+        for (let i = a, k = i0 + a - s.i; i < b; i++, k++) {
+          X[i] += s.l[k] * g;
+          Y[i] += s.r[k] * g;
+          g += dg;
+        }
+      }
+      while (v0 < voices.length && voices[v0].i + voices[v0].n <= i0) v0++;
+      for (let h = v0; h < voices.length && voices[h].i < i0 + m; h++) {
+        const v = voices[h];
+        voice(v, i0, Math.max(0, v.i - i0), Math.min(m, v.i + v.n - i0));
+      }
+      let sum = 0;
+      for (let i = 0; i < m; i += 4) sum += (X[i] + Y[i]) ** 2;
+      loud[j] = Math.sqrt(sum / m);
+      let a = o.all ? ramp(p0, o.all) : 1;
+      const da = ((o.all ? ramp(p1, o.all) : 1) - a) / m;
+      for (let i = 0; i < m;) {
+        const e = Math.min(m, i + 64);
+        let pk = 0;
+        for (let k = i; k < e; k++) {
+          const l = (L[k] += X[k]),
+            r = (R[k] += Y[k]);
+          if (l > pk) pk = l;
+          else if (-l > pk) pk = -l;
+          if (r > pk) pk = r;
+          else if (-r > pk) pk = -r;
+        }
+        const want = curve.gain(pk * a),
+          next = squeeze + (want - squeeze) * (want < squeeze ? fast : slow),
+          ds = (next - squeeze) / (e - i);
+        let s = squeeze;
+        for (; i < e; i++) {
+          const g = s * a * curve.up * 32767,
+            l = L[i] * g,
+            r = R[i] * g;
+          out[used++] = l > 32767 ? 32767 : l < -32767 ? -32767 : l;
+          out[used++] = r > 32767 ? 32767 : r < -32767 ? -32767 : r;
+          s += ds;
+          a += da;
+        }
+        squeeze = next;
+      }
+      if (used === out.length || i0 + B >= n) {
+        files.push(new Blob([out.subarray(0, used)]));
+        used = 0;
+      }
+    }
+    return [new Blob(files, { type: 'audio/wav' }), loud];
+  }
+  return {
+    SR,
+    STEP,
+    texture,
+    textures: Object.keys(nature),
+    bell,
+    ease,
+    bellKinds: Object.keys(bells),
+    harm,
+    breath,
+    drum,
+    guide,
+    taps,
+    small,
+    riff,
+    warm,
+    mix,
+  };
 }
 
 /* ---------- drawing ---------- */
@@ -1867,7 +2360,9 @@ const S = (() => {
       : [],
     ack: d.ack && typeof d.ack === 'object' ? d.ack : {},
     far: d.far === true /* the way out through a media element has played on with this iPhone's screen off */,
-    way: one(d.way, [0, 1, 2], 0) /* the way out that this iPhone leaves alone, see the audio engine */,
+    way: one(d.way, [0, 1, 2], 0) /* the way out that this iPhone leaves alone, see the live engine */,
+    file: d.file !== false /* an iPhone plays the programme as sound files, unless it has refused them */,
+    miss: num(d.miss, 0, 9, 0) /* visits in which files got nowhere and the live engine had to stand in */,
     log,
     opt,
   };
@@ -1945,11 +2440,146 @@ jot(
   `page opened ${new Date().toDateString()}${matchMedia('(display-mode: standalone)').matches || navigator.standalone ? ' from the Home Screen' : ''}`,
 );
 
-/* ---------- audio engine ----------
+/* ---------- audio ----------
+   There are two engines behind one set of controls, A:
+   Live mixes with Web Audio while it plays. Tape, for iPhone and iPad, plays the same programme as sound files. */
+const E0 = DSP(),
+  apple = 'GestureEvent' in window && navigator.maxTouchPoints > 1;
+
+/* synthesis runs in workers, or on the page if the browser refuses them */
+const helper = () => {
+  let w = null,
+    dead = false,
+    n = 0;
+  const jobs = new Map(),
+    local = j => setTimeout(() => j.ok(E0[j.fn](...j.a)), 20),
+    fail = () => {
+      dead = true;
+      w = null;
+      for (const j of jobs.values()) local(j);
+      jobs.clear();
+    };
+  return (fn, ...a) =>
+    new Promise(ok => {
+      const j = { fn, a, ok };
+      if (!w && !dead)
+        try {
+          w = new Worker(
+            URL.createObjectURL(
+              new Blob(
+                [
+                  `const D=(${DSP})();onmessage=e=>{const{i,fn,a}=e.data,r=D[fn](...a);postMessage({i,r},r.map(x=>x.buffer).filter(Boolean))}`,
+                ],
+                { type: 'text/javascript' },
+              ),
+            ),
+          );
+          w.onmessage = e => {
+            const q = jobs.get(e.data.i);
+            jobs.delete(e.data.i);
+            q && q.ok(e.data.r);
+          };
+          w.onerror = e => {
+            e.preventDefault?.();
+            fail();
+          };
+        } catch (_) {
+          dead = true;
+        }
+      if (dead) return local(j);
+      jobs.set(++n, j);
+      w.postMessage({ i: n, fn, a });
+    });
+};
+/* a small sound file made on the spot: f gives the level at each sample */
+const wav = (sec, f) => {
+  const R = 8000,
+    d = new Int16Array(R * sec);
+  for (let i = 0; i < d.length; i++) d[i] = f(i, i / R) * 32767;
+  return URL.createObjectURL(new Blob([E0.riff(d.length, R, 1), d], { type: 'audio/wav' }));
+};
+/* next to nothing, to be looped: keeps the phone's sound switched on */
+let faint = '';
+const quiet = () => (faint ||= wav(12, i => (i % 97 ? 0 : 1 / 128)));
+
+/* timers for the recovery of the sound. With the screen off those of a page are rounded up to whole seconds, a worker's are not */
+const exact = (() => {
+  const jobs = new Map();
+  let w = null,
+    n = 0;
+  const clear = i => {
+      clearTimeout(jobs.get(i)?.id);
+      jobs.delete(i);
+    },
+    fire = i => {
+      const j = jobs.get(i);
+      clear(i);
+      j?.f();
+    };
+  return {
+    clear,
+    /* while the screen is still on */
+    ready() {
+      if (w === null)
+        try {
+          const f = 'onmessage=e=>setTimeout(()=>postMessage(e.data[0]),e.data[1])';
+          w = new Worker(URL.createObjectURL(new Blob([f], { type: 'text/javascript' })));
+          w.onmessage = e => fire(e.data);
+          w.onerror = e => {
+            e.preventDefault?.();
+            w = false;
+          };
+        } catch (_) {
+          w = false;
+        }
+    },
+    set(f, ms) {
+      jobs.set(++n, { f, id: setTimeout(fire, ms, n) });
+      if (w && document.hidden) w.postMessage([n, ms]);
+      return n;
+    },
+  };
+})();
+
+const myBell = () => [S.bell.type, S.f.toFixed(1), S.bell.soft.toFixed(1)].join('|'),
+  /* the level of the person's own bell inside a practice */
+  bellIn = v => 1.1 * Math.max(0.35, S.bell.vol) ** 2 * v,
+  /* the tone as it is set now */
+  myTone = () => {
+    const t = S.tone,
+      f = S.f * 2 ** t.oct;
+    return {
+      f,
+      split: t.type === 'binaural' ? t.beat : 0,
+      thick: t.type === 'drone' ? 0.4 : 0,
+      pulse: t.type === 'pulse',
+      beat: t.beat,
+      warm: t.warm,
+      g: (0.2 * E0.ease(f) * t.vol ** 2) / (1 + 0.6 * t.warm),
+    };
+  };
+
+/* the app is easily open in several tabs, and an iPhone may let them take the sound from each other: the last one plays */
+const copies = window.BroadcastChannel ? new window.BroadcastChannel('ning') : null,
+  claim = () => copies?.postMessage('plays');
+if (copies)
+  copies.onmessage = () => {
+    A.note('plays in another tab');
+    A.yield();
+  };
+/* the next tap beside the buttons, which see to the sound themselves, brings the sound back */
+function bare(e) {
+  if (e.target.closest?.('button, a, input')) return;
+  removeEventListener('touchend', bare);
+  if (A.wanted) A.unlock();
+}
+const byTap = () => addEventListener('touchend', bare, { passive: true });
+
+/* ----- the live engine -----
    nature + tone + bell -> mixG (play / pause / level under a session) -> timerG (sleep fade) -> limiter
    session cues and test strikes go round the first two so the sleep timer never clips them. */
-const E0 = DSP();
-const A = (() => {
+let standIn = false; /* the live engine plays because files got nowhere */
+const Live = (() => {
   const AC = window.AudioContext || window.webkitAudioContext;
   let ctx = null,
     lim,
@@ -1983,51 +2613,6 @@ const A = (() => {
   const layers = new Map();
   navigator.audioSession?.addEventListener?.('statechange', () => note('phone'));
 
-  /* synthesis runs in workers, or on the page if the browser refuses them */
-  const helper = () => {
-    let w = null,
-      dead = false,
-      n = 0;
-    const jobs = new Map(),
-      local = j => setTimeout(() => j.ok(E0[j.fn](...j.a)), 20),
-      fail = () => {
-        dead = true;
-        w = null;
-        for (const j of jobs.values()) local(j);
-        jobs.clear();
-      };
-    return (fn, ...a) =>
-      new Promise(ok => {
-        const j = { fn, a, ok };
-        if (!w && !dead)
-          try {
-            w = new Worker(
-              URL.createObjectURL(
-                new Blob(
-                  [
-                    `const D=(${DSP})();onmessage=e=>{const{i,fn,a}=e.data,r=D[fn](...a);postMessage({i,r},r.map(x=>x.buffer))}`,
-                  ],
-                  { type: 'text/javascript' },
-                ),
-              ),
-            );
-            w.onmessage = e => {
-              const q = jobs.get(e.data.i);
-              jobs.delete(e.data.i);
-              q && q.ok(e.data.r);
-            };
-            w.onerror = e => {
-              e.preventDefault?.();
-              fail();
-            };
-          } catch (_) {
-            dead = true;
-          }
-        if (dead) return local(j);
-        jobs.set(++n, j);
-        w.postMessage({ i: n, fn, a });
-      });
-  };
   const texWork = helper(),
     bellWork = helper();
   const toBuf = c => {
@@ -2052,7 +2637,6 @@ const A = (() => {
     const [t, f, s] = k.split('|');
     return bellWork('bell', t, +f, +s, E0.SR).then(toBuf);
   });
-  const myBell = () => [S.bell.type, S.f.toFixed(1), S.bell.soft.toFixed(1)].join('|');
 
   const to = (p, v, tc = 0.06, when = ctx.currentTime) => {
     p.cancelScheduledValues(when);
@@ -2064,13 +2648,8 @@ const A = (() => {
     dest && g.connect(dest);
     return g;
   };
-  const harm = w => {
-    const a = [1, 0.52 * w, 0.3 * w, 0.17 * w, 0.1 * w, 0.06 * w],
-      re = new Float32Array(7),
-      im = new Float32Array(7);
-    a.forEach((x, i) => (im[i + 1] = x));
-    return ctx.createPeriodicWave(re, im, { disableNormalization: true });
-  };
+  const harm = w =>
+    ctx.createPeriodicWave(new Float32Array(7), Float32Array.of(0, ...E0.harm(w)), { disableNormalization: true });
 
   function init() {
     try {
@@ -2119,9 +2698,9 @@ const A = (() => {
      sound at any other time, often right after a start, and may need seconds to switch its audio on.
      So the audio clock is watched. A start that is cut short is made again, each time by another way out:
      0 straight out with the quiet loop beside it, 1 straight out alone, 2 through a media element.
-     Sound that played for a while and is then cut comes back by the next way at once, up to LATE times after a tap.
-     The way that plays on for a minute after that is kept for the next visits. */
-  const apple = 'GestureEvent' in window && navigator.maxTouchPoints > 1;
+     Sound that played for a while and is then cut comes back by the next way at once, however often that happens.
+     The way that plays on for a minute after that is kept for the next visits.
+     All this is for a phone that refuses the sound files of the other engine. */
   let way = null,
     hit = -1e9 /* the last tap that asked for sound */,
     at = -1e9 /* the last start, by a tap or by the app */,
@@ -2138,18 +2717,17 @@ const A = (() => {
     beaten = false /* the way through a media element has failed too */,
     tries = 0 /* starts cut short in a row */,
     lates = 0 /* cuts after a good while, since the last tap */,
+    night = 0 /* the same with the screen off */,
     patience = 0,
     pend = 0,
     quick = 0,
     due = 0;
-  const LATE = 6,
-    stamp = () => performance.now(),
+  const stamp = () => performance.now(),
     wanted = () => playing || !!cue,
     /* too soon for a person to have pressed pause */
     early = () => stamp() - (document.hidden ? hid : Math.max(hit, rose)) < 1500,
     barred = () =>
-      navigator.audioSession?.type !== 'playback' ||
-      !CSS.supports('text-wrap', 'balance') /* came with 17.5 */,
+      navigator.audioSession?.type !== 'playback' || !CSS.supports('text-wrap', 'balance') /* came with 17.5 */,
     usual = () => (!apple ? 0 : S.far || barred() ? 2 : S.way);
   const still = () => {
     const c = ctx.currentTime;
@@ -2192,13 +2770,6 @@ const A = (() => {
     });
     setTimeout(() => spk.readyState < 2 && plain(), 2000);
   }
-  /* a tap beside the buttons, which see to the sound themselves */
-  function bare(e) {
-    if (e.target.closest?.('button, a, input')) return;
-    removeEventListener('touchend', bare);
-    if (wanted()) unlock();
-  }
-  const byTap = () => addEventListener('touchend', bare, { passive: true });
   function start(ms = 4400) {
     at = seenT = stamp();
     seenC = ctx.currentTime;
@@ -2222,9 +2793,11 @@ const A = (() => {
       n = stamp();
     if (!apple || own || !wanted()) return;
     if (ctx.state === 'running' && gone < 900) {
-      if (heard && (tries || lates) && !document.hidden && n - rose > 60000) {
+      if (heard && (tries || lates || standIn) && !document.hidden && n - rose > 60000) {
         tries = lates = 0;
         S.way = way;
+        if (standIn && ++S.miss > 1) S.file = false; /* once may have been a phone call. Twice is no accident */
+        standIn = false;
         save();
         note('keeps this way');
       }
@@ -2236,15 +2809,18 @@ const A = (() => {
       return;
     }
     if (lost || pend || (!ran && n - at < patience)) return;
-    const late = heard && !document.hidden && n - rose > 4000;
+    const late = heard && n - (document.hidden ? Math.max(rose, hid) : rose) > 4000;
     heard = false;
-    if (late && lates < LATE) {
-      lates++;
+    if (late) {
       tries = 0;
-      turn();
+      if (document.hidden) night++;
+      else {
+        lates++;
+        turn();
+      }
     }
-    /* with the screen off only what the lock itself has cut: later on the sound may belong to a call or another app */
-    if (document.hidden ? !tries && n - hid < 3000 : tries < 3 && (late ? lates < LATE : lates || n - hit < 9000)) {
+    /* what the lock itself has cut gets one more chance: a way that ends with the screen off always does */
+    if (document.hidden && !night ? !tries && n - hid < 3000 : tries < 3 && (night || lates || n - hit < 9000)) {
       pend = setTimeout(again, 350);
       watch();
     } else giveUp();
@@ -2308,7 +2884,7 @@ const A = (() => {
       c = ctx && ctx.currentTime,
       soon = early();
     note('pause from outside');
-    if (!apple || !wanted() || (document.hidden && n - Math.max(hit, at, hid) > 8000)) return pause();
+    if (!apple || !wanted()) return pause();
     setTimeout(() => {
       if (!wanted()) return;
       if (cutAt >= n || ctx.state !== 'running' || ctx.currentTime - c < 0.1) mind();
@@ -2318,7 +2894,7 @@ const A = (() => {
   /* the screen went off: note where the audio clock stood */
   function away() {
     hid = stamp();
-    tries = 0;
+    tries = night = 0;
     due = 5000;
     if (!ctx) return;
     note('screen off');
@@ -2332,6 +2908,7 @@ const A = (() => {
       more = d ? ctx.currentTime - d.at : 0,
       cut = d && Date.now() - d.t > 5000 && more < 1;
     dark = null;
+    night = 0;
     note('screen on');
     if (cut) {
       beaten ||= d.far;
@@ -2348,53 +2925,16 @@ const A = (() => {
     return cut ? (beaten ? 'both' : 'first') : '';
   }
 
-  /* a sound file made on the spot: f gives the level at each sample */
-  const file = (sec, f) => {
-    const R = 8000,
-      n = R * sec,
-      d = new DataView(new ArrayBuffer(44 + n * 2)),
-      w = (o, t) => [...t].forEach((c, i) => d.setUint8(o + i, c.charCodeAt(0)));
-    w(0, 'RIFF');
-    d.setUint32(4, 36 + n * 2, true);
-    w(8, 'WAVEfmt ');
-    d.setUint32(16, 16, true);
-    d.setUint16(20, 1, true);
-    d.setUint16(22, 1, true);
-    d.setUint32(24, R, true);
-    d.setUint32(28, R * 2, true);
-    d.setUint16(32, 2, true);
-    d.setUint16(34, 16, true);
-    w(36, 'data');
-    d.setUint32(40, n * 2, true);
-    for (let i = 0; i < n; i++) d.setInt16(44 + i * 2, f(i, i / R) * 32767, true);
-    return URL.createObjectURL(new Blob([d], { type: 'audio/wav' }));
-  };
   /* a quiet looping media element: keeps older iPhones on the media channel and gives the lock screen something to control */
-  let loop = '';
   function anchor() {
-    if (!loop)
-      try {
-        loop = file(12, i => (i % 97 ? 0 : 1 / 128));
-      } catch (_) {
-        return;
-      }
     if (!keep) {
-      keep = new Audio(loop);
+      keep = new Audio(quiet());
       keep.loop = true;
       keep.setAttribute('playsinline', '');
     }
     keep.play()?.catch?.(() => {});
   }
 
-  /* the app is easily open in several tabs, and an iPhone may let them take the sound from each other: the last one plays */
-  const copies = window.BroadcastChannel ? new window.BroadcastChannel('ning') : null;
-  if (copies)
-    copies.onmessage = () => {
-      if (!ctx) return;
-      note('plays in another tab');
-      if (wanted()) watch('pause');
-      hush();
-    };
   function hush() {
     own = true;
     ctx.suspend().catch(() => {});
@@ -2421,7 +2961,7 @@ const A = (() => {
     clearTimeout(pend);
     pend = 0;
     start();
-    copies?.postMessage('plays');
+    claim();
     return true;
   }
 
@@ -2436,7 +2976,7 @@ const A = (() => {
       was = 0;
     if (w === 3) {
       hush();
-      el = new Audio(file(sec + 6, (i, t) => 0.12 * Math.sin(1382.3 * t) * Math.min(1, t * 2)));
+      el = new Audio(wav(sec + 6, (i, t) => 0.12 * Math.sin(1382.3 * t) * Math.min(1, t * 2)));
       el.play().catch(() => {});
     } else {
       way = w;
@@ -2478,17 +3018,19 @@ const A = (() => {
   }
   /* after the test: keep to a way that lasted. ok[way] */
   function settle(ok) {
-    if (apple && !ok[usual()]) {
-      const w = [0, 1, 2].find(w => ok[w]);
-      if (w >= 0) {
+    const w = [0, 1, 2].find(w => ok[w]);
+    if (apple && (ok[3] || w >= 0)) {
+      S.file = !!ok[3];
+      S.miss = 0;
+      if (w >= 0 && !ok[usual()]) {
         if (w < 2) S.far = false;
         S.way = w;
-        save();
       }
+      save();
     }
     way = usual();
     hush();
-    return way;
+    return apple && S.file ? 3 : way;
   }
 
   const quit = (l, tc = 0.25) => {
@@ -2526,16 +3068,15 @@ const A = (() => {
   }
 
   function setTone() {
-    const t = S.tone;
-    if (!t.on) {
+    const t = myTone();
+    if (!S.tone.on) {
       if (tone) {
         quit(tone);
         tone = null;
       }
       return;
     }
-    const f = S.f * 2 ** t.oct,
-      split = t.type === 'binaural' ? t.beat : 0,
+    const { f, split } = t,
       osc = (d, w) => {
         const o = ctx.createOscillator();
         o.setPeriodicWave(w);
@@ -2584,17 +3125,16 @@ const A = (() => {
       const w = harm(t.warm);
       for (const x of [o.l, o.r, o.l2, o.r2]) x.setPeriodicWave(w);
     }
-    const pulse = t.type === 'pulse';
     to(o.l.frequency, f, 0.04);
     to(o.r.frequency, f + split, 0.04);
     to(o.l2.frequency, f + 0.11, 0.04);
     to(o.r2.frequency, f - 0.13, 0.04);
-    to(o.thick.gain, t.type === 'drone' ? 0.4 : 0, 0.3);
+    to(o.thick.gain, t.thick, 0.3);
     to(o.lfo.frequency, t.beat, 0.1);
-    to(o.dep.gain, pulse ? 0.42 : 0, 0.2);
-    to(o.am.gain, pulse ? 0.56 : 1, 0.2);
-    to(o.sd.gain, t.type === 'drone' ? 0.16 : 0, 0.3);
-    to(o.g.gain, (0.2 * E0.ease(f) * t.vol ** 2) / (1 + 0.6 * t.warm), o.live ? 0.06 : 0.8);
+    to(o.dep.gain, t.pulse ? 0.42 : 0, 0.2);
+    to(o.am.gain, t.pulse ? 0.56 : 1, 0.2);
+    to(o.sd.gain, t.thick ? 0.16 : 0, 0.3);
+    to(o.g.gain, t.g, o.live ? 0.06 : 0.8);
     o.live = true;
   }
 
@@ -2729,45 +3269,10 @@ const A = (() => {
 
   /* ----- session cues ----- */
   let cue = null;
-  function breathNoise() {
-    const n = (ctx.sampleRate * 5) | 0,
-      b = ctx.createBuffer(1, n, ctx.sampleRate),
-      d = b.getChannelData(0);
-    let a = 0,
-      c = 0,
-      e = 0;
-    for (let i = 0; i < n; i++) {
-      const w = Math.random() * 2 - 1;
-      a = 0.997 * a + w * 0.03;
-      c = 0.96 * c + w * 0.12;
-      e = 0.72 * e + w * 0.3;
-      d[i] = (a + c + e) * 0.42;
-    }
-    for (let i = 0, m = 2000; i < m; i++) d[i] = (d[i] * i) / m + d[n - m + i] * (1 - i / m);
-    b._end = (n - 2000) / ctx.sampleRate;
+  const mono = (d, sr) => {
+    const b = new AudioBuffer({ length: d.length, sampleRate: sr });
+    b.copyToChannel(d, 0);
     return b;
-  }
-  function drumBuf() {
-    const sr = E0.SR,
-      n = (sr * 0.7) | 0,
-      b = ctx.createBuffer(1, n, sr),
-      d = b.getChannelData(0);
-    let ph = 0;
-    for (let i = 0; i < n; i++) {
-      const t = i / sr;
-      ph += (TAU * (92 + 46 * Math.exp(-t * 26))) / sr;
-      d[i] =
-        (Math.sin(ph) * Math.exp(-t * 8) * 0.6 +
-          Math.sin(ph * 1.59) * Math.exp(-t * 13) * 0.25 +
-          (Math.random() * 2 - 1) * Math.exp(-t * 90) * 0.22) *
-        Math.min(1, i / 60);
-    }
-    return b;
-  }
-  const fold = (f, lo) => {
-    while (f < lo) f *= 2;
-    while (f >= lo * 2) f /= 2;
-    return f;
   };
   function cueOn() {
     if (cue && cue.dead) cueClear();
@@ -2778,9 +3283,8 @@ const A = (() => {
         ng = gain(0, g),
         os = ctx.createOscillator(),
         og = gain(0, g);
-      nz.buffer = breathNoise();
+      nz.buffer = mono(E0.breath(ctx.sampleRate), ctx.sampleRate);
       nz.loop = true;
-      nz.loopEnd = nz.buffer._end;
       bp.type = 'bandpass';
       bp.Q.value = 0.75;
       nz.connect(bp);
@@ -2789,17 +3293,13 @@ const A = (() => {
       os.setPeriodicWave(harm(0.35));
       os.connect(og);
       os.start();
-      cue = { g, nz, bp, ng, os, og, bells: [], b: {}, drum: drumBuf(), src: [nz, os] };
-      const f = fold(S.f, 264);
-      for (const [k, r] of [
-        ['in', 1],
-        ['out', 2 / 3],
-        ['hold', 1.5],
-        ['rest', 1.5],
-      ])
-        bell(`bowl|${(f * r).toFixed(1)}|0.6`).then(b => {
+      cue = { g, nz, bp, ng, os, og, bells: [], b: { drum: mono(E0.drum(), E0.SR) }, src: [nz, os] };
+      for (const x of ['in', 'out', 'hold']) {
+        const k = E0.small(S.f, x);
+        bell(k).then(b => {
           if (cue) cue.b[k] = b;
         });
+      }
     }
     to(cue.g.gain, 1, 0.03);
   }
@@ -2837,73 +3337,30 @@ const A = (() => {
         o.g.disconnect();
       }
   }
-  /* one phase of guide sound, booked at audio time t for d seconds */
-  function cuePhase(x, t, d, drum) {
-    if (!cue || (S.guide.type === 'off' && !drum)) return;
-    const v = S.guide.vol ** 2,
-      e = t + d,
-      inn = x.k === 'in' || x.k === 'sip',
-      type = S.guide.type;
-    if (drum)
-      for (let b = 0; b < x.s; b++) cue.bells.push(ring(cue.drum, t + (b * d) / x.s, 1.5 * v * (b ? 0.6 : 1), cue.g));
-    if (type === 'air' && (inn || x.k === 'out')) {
-      const g = cue.ng.gain,
-        f = cue.bp.frequency,
-        G = 1.9 * v * (x.soft ? 0.28 : 1),
-        a = Math.min(0.7, d * 0.24),
-        low = x.k === 'sip' ? 1150 : 460,
-        high = x.k === 'sip' ? 2100 : 1500;
-      g.setValueAtTime(0, t);
-      f.setValueAtTime(inn ? low : 1350, t);
-      f.exponentialRampToValueAtTime(inn ? high : 340, e);
-      if (inn) {
-        g.linearRampToValueAtTime(G * 0.92, t + d * 0.62);
-        g.linearRampToValueAtTime(0, e - 0.03);
-      } else {
-        g.linearRampToValueAtTime(G, t + a);
-        g.linearRampToValueAtTime(G * 0.5, t + d * 0.6);
-        g.linearRampToValueAtTime(0, e - 0.03);
-      }
+  /* the guide sound of one phase, booked at audio time t */
+  function cuePhase(x, t, drums) {
+    const type = S.guide.type,
+      v = S.guide.vol ** 2;
+    if (!cue) return;
+    for (const [dt, k, g] of E0.taps(type, x, v, S.f, drums))
+      if (cue.b[k]) cue.bells.push(ring(cue.b[k], t + dt, g, cue.g));
+    const w = E0.guide(type, x, v, S.f),
+      [f, g] = type === 'air' ? [cue.bp.frequency, cue.ng.gain] : [cue.os.frequency, cue.og.gain];
+    if (!w) {
+      if (type === 'tone') g.setValueAtTime(0, t);
+      return;
     }
-    if (type === 'tone') {
-      const g = cue.og.gain,
-        f = cue.os.frequency,
-        b = fold(S.f, 150),
-        G = 0.2 * v * E0.ease(b * 1.2),
-        up = b * 1.5;
-      if (inn) {
-        const s = x.from != null ? b + (up - b) * x.from : b,
-          z = b + (up - b) * x.end;
-        f.setValueAtTime(s, t);
-        f.exponentialRampToValueAtTime(z, e);
-        g.setValueAtTime(x.from > 0.05 ? G * 0.6 : 0, t);
-        g.linearRampToValueAtTime(G, t + d * 0.7);
-        g.linearRampToValueAtTime(G * 0.6, e);
-      } else if (x.k === 'hold') {
-        g.setValueAtTime(G * 0.6, t);
-        g.linearRampToValueAtTime(G * 0.28, t + Math.min(1.2, d * 0.3));
-        g.setValueAtTime(G * 0.28, e - 0.05);
-      } else if (x.k === 'out') {
-        f.setValueAtTime(b + (up - b) * x.from, t);
-        f.exponentialRampToValueAtTime(b, e);
-        g.setValueAtTime(G * 0.5, t);
-        g.linearRampToValueAtTime(G, t + a1(d));
-        g.linearRampToValueAtTime(0, e - 0.03);
-      } else g.setValueAtTime(0, t);
-    }
-    if (type === 'bell') {
-      const k = inn ? 'in' : x.k,
-        b = cue.b[k];
-      if (b && d > 0.9) cue.bells.push(ring(b, t, 1.25 * v * (k === 'hold' || k === 'rest' ? 0.4 : 1), cue.g));
-    }
+    f.setValueAtTime(w.f[0], t);
+    f.exponentialRampToValueAtTime(w.f[1], t + x.len);
+    g.setValueAtTime(w.g[0][1], t);
+    for (const [dt, l] of w.g.slice(1)) g.linearRampToValueAtTime(l, t + dt);
   }
-  const a1 = d => Math.min(0.8, d * 0.2);
   /* the user's own bell inside a session */
   function cueBell(t, v = 1) {
     const c = ctx;
     bell(myBell()).then(b => {
       if (ctx !== c || t < ctx.currentTime - 0.5) return;
-      const o = ring(b, t, 1.1 * Math.max(0.35, S.bell.vol) ** 2 * v, cue ? cue.g : fx);
+      const o = ring(b, t, bellIn(v), cue ? cue.g : fx);
       cue && cue.bells.push(o);
       busy = Math.max(busy, t + b.duration);
     });
@@ -2913,7 +3370,7 @@ const A = (() => {
     bell(myBell()).then(b => {
       for (let i = 0; i < n; i++) {
         const t = ctx.currentTime + 0.05 + i * 4.2;
-        ring(b, t, 1.1 * Math.max(0.35, S.bell.vol) ** 2 * v, fx);
+        ring(b, t, bellIn(v), fx);
         busy = Math.max(busy, t + b.duration);
       }
     });
@@ -2929,9 +3386,8 @@ const A = (() => {
       note('screen still off');
     }
     /* an iPhone takes long to switch its audio on again, so stay ready for a minute after a pause */
-    if (!wanted() && ctx.state === 'running' && ctx.currentTime > busy + (apple && !document.hidden ? 60 : 0.5)) {
-      hush();
-    }
+    const wait = apple && !document.hidden && !Tape.used ? 60 : 0.5;
+    if (!wanted() && ctx.state === 'running' && ctx.currentTime > busy + wait) hush();
   }
   function loud() {
     if (!ctx || ctx.state !== 'running') return 0;
@@ -2940,8 +3396,8 @@ const A = (() => {
     for (const v of wave) s += v * v;
     return Math.sqrt(s / wave.length);
   }
-  function prepare() {
-    for (const k in S.nature) tex(k);
+  function prepare(all) {
+    if (all) for (const k in S.nature) tex(k);
     bell(myBell());
   }
 
@@ -2949,7 +3405,11 @@ const A = (() => {
     unlock,
     away,
     home,
-    byTap,
+    yield: () => {
+      if (!ctx) return;
+      if (wanted()) watch('pause');
+      hush();
+    },
     probe,
     settle,
     asked,
@@ -2978,7 +3438,6 @@ const A = (() => {
       muteBell = v;
       if (playing) setBell(!v);
     },
-    freshBell: () => bell(myBell()),
     on: fn => {
       watch = fn;
     },
@@ -2987,6 +3446,9 @@ const A = (() => {
     },
     get playing() {
       return playing;
+    },
+    get wanted() {
+      return wanted();
     },
     /* the sound is wanted but gone, and the app has stopped trying */
     get lost() {
@@ -2999,13 +3461,956 @@ const A = (() => {
     get timerG() {
       return timerG;
     },
-    get cue() {
-      return cue;
+  };
+})();
+
+/* ----- the engine that plays sound files -----
+   What plays on most steadily on an iPhone, with the screen off too, is what a podcast does: a media element with a plain
+   sound file. So there the programme is mixed ahead of time, the breaths of a practice and the fade of the sleep timer
+   included, into files of up to six minutes. While one plays, nothing has to happen in time. The next one is ready long
+   before it is needed and takes over with a crossfade, and so does a new one when something is changed.
+   If the phone takes the sound away, the same file starts again where it stopped, as often as it takes.
+   pos() is the clock of the programme, in seconds. It waits for the sound at a start, and for a moment after a cut.
+   A practice goes by this clock, so picture and sound stay together. */
+const Tape = (() => {
+  const LONG = 360 /* the longest file, seconds */,
+    SHORT = 60 /* right after a change: another one may follow */,
+    JOIN = 3 /* the crossfade */,
+    EARLY = 2 /* the next file starts this much before it, in silence */,
+    RING = 26 /* no strike rings longer */,
+    /* how long to wait before the next attempt, ms: a start may take the phone seconds, after a cut every moment counts */
+    PATIENT = [1200, 1800, 3000],
+    QUICK = [120, 250, 500, 800, 1500, 3000, 6000, 12000, 25000];
+  const work = helper(),
+    stamp = () => performance.now(),
+    phone = () => navigator.audioSession?.state;
+  let used = apple && S.file,
+    watch = () => {};
+
+  let on = false /* the mix */,
+    lvl = 1,
+    mute = false /* no bell in the mix */,
+    bellKey = '',
+    first = 0 /* its first strike */,
+    soon = false /* that is: as soon as the next file starts */,
+    calls = [] /* strikes asked for, likewise. [after, which, level] */,
+    hits = [] /* the same, once they have a time */,
+    tuning = false,
+    practice = null; /* the one in the current file */
+
+  let els = null /* two media elements, freed by a tap */,
+    cur = null /* the file to be heard */,
+    old = null /* the one it takes over from */,
+    nxt = null /* the one to follow */,
+    until = 0 /* when the old one may stop */,
+    solo = false /* the phone plays only one at a time */,
+    job = 0,
+    flying = false /* a file is being mixed and started */,
+    dirty = false /* and something has changed since */,
+    lead = 0.7 /* what that takes, seconds */,
+    rate = 0 /* seconds of sound mixed in a second */,
+    asap = false,
+    due = 0,
+    since = 0,
+    later = 0,
+    pend = 0,
+    poll = 0;
+
+  let own = true /* silent because the app or a person wants it so */,
+    lost = false /* the phone keeps the sound off, only a tap helps */,
+    refused = false /* and it has never let a file play */,
+    worked = false,
+    fine = false /* a file has played on for a while */,
+    at = -1e9 /* the last start */,
+    rose = -1e9 /* its first sound */,
+    seen = 0 /* the file was last seen moving */,
+    cutAt = -1e9 /* the phone last took the sound */,
+    struck = -1e9 /* the phone last said so itself */,
+    sought = -1e9,
+    tried = -1e9,
+    cuts = [] /* those of the last two minutes */,
+    told = false,
+    tries = 0,
+    brief = 0 /* cuts right after a start, in a row */,
+    spoilt = 0 /* files that never loaded, in a row */,
+    mum = false /* the phone does not say when it takes the sound */,
+    doubt = 0,
+    dark = null; /* the screen is off: since when, and the seconds of sound played */
+
+  /* ----- the clock ----- */
+  let z = 0,
+    held = null,
+    heldAt = 0,
+    wait = 0;
+  const pos = () => (held === null ? (stamp() - z) / 1000 : held + Math.max(0, stamp() - heldAt - wait) / 1000);
+  /* stand still at p, for ms at most */
+  const hold = (ms, p = pos()) => {
+    held = p;
+    heldAt = stamp();
+    wait = ms;
+  };
+  const run = (p = pos()) => {
+    held = null;
+    z = stamp() - p * 1000;
+  };
+  if (used) hold(Infinity, 0);
+
+  const note = s =>
+    jot(
+      [
+        s,
+        'at ' + pos().toFixed(1),
+        cur
+          ? `file ${cur.a.toFixed(0)}-${cur.to.toFixed(0)} ${cur.el.paused ? 'off' : 'on'} ${cur.el.currentTime.toFixed(1)}`
+          : 'no file',
+        'phone ' + (phone() || '?'),
+        document.hidden ? 'dark' : '',
+      ].join(' | '),
+    );
+
+  /* ----- the programme ----- */
+  const ringing = () => calls.length || hits.some(h => h[0] + RING > pos()),
+    wanted = () => !tuning && (X && !X.over ? !X.paused : on || !!ringing());
+  const timed = a => calls.map(([dt, k, g]) => [a + 0.05 + dt, k, g]);
+  /* all that is to be heard from a on, with what is already known to follow a practice. For the format see mix() */
+  function want(a) {
+    const q = {
+        nat: {},
+        tone: null,
+        bell: null,
+        lv: [on ? lvl : 0],
+        end: null,
+        fade: 1,
+        cue: null,
+        hits: [...hits, ...timed(a)],
+        last: 0 /* the clock has to go on until then */,
+      },
+      x = X && !X.over && !X.paused ? X : null,
+      follows = !!x && x.s.chain && hasMix(); /* the mix goes on alone */
+    let from = !bellKey ? null : soon ? a + 0.12 : first;
+    if (x) {
+      const begin = x.t0 / 1000,
+        end = (q.last = begin + x.pl.total),
+        k = myBell();
+      if (x.p.kind) for (const e of x.pl.ev) q.hits.push([begin + e.t, k, bellIn(e.bell)]);
+      else if (S.guide.type !== 'off' || x.p.drum)
+        q.cue = { type: S.guide.type, v: S.guide.vol ** 2, f: S.f, drum: !!x.p.drum, z: begin, ev: x.pl.ev };
+      if (follows) {
+        q.lv.push([end, 1, 1.6]);
+        from = end + (on ? S.bell.every : 0.12);
+      }
+      if (!x.s.chain) {
+        for (let i = 0; i < (x.p.kind === 'sit' ? 3 : 1); i++) q.hits.push([end + 0.05 + i * 4.2, k, bellIn(0.85)]);
+        if (on && !x.was) {
+          const left = (S.timer || 10) * 60;
+          q.end = end + left;
+          q.fade = Math.min(S.fade * 60, left * 0.9);
+        }
+      }
+    }
+    if (T.end) {
+      q.end = pos() + T.remain();
+      q.fade = Math.min(S.fade * 60, T.total * 0.9);
+    }
+    if (on || follows) {
+      for (const k in S.nature) q.nat[k] = S.nature[k] ** 2;
+      if (S.tone.on) q.tone = myTone();
+      if (S.bell.on && from !== null) q.bell = { k: myBell(), every: S.bell.every, from, g: 1.1 * S.bell.vol ** 2 };
+    }
+    return q;
+  }
+  const near = (a, b, d) => a === b || (a !== null && b !== null && Math.abs(a - b) < d),
+    json = JSON.stringify,
+    cueEnds = c => {
+      const l = c.ev[c.ev.length - 1];
+      return c.z + l.t + l.x.len;
+    };
+  /* does the programme q already hold all that w asks for from p on? A second more or less makes no difference */
+  function same(q, w, p) {
+    const lv = m => {
+        let i = 0;
+        while (i + 1 < m.lv.length && m.lv[i + 1][0] <= p + 0.5) i++;
+        return [i ? m.lv[i][1] : m.lv[0], ...m.lv.slice(i + 1)];
+      },
+      l1 = lv(q),
+      l2 = lv(w),
+      mixed = l1[0] > 0 || l1.length > 1;
+    if (l1.length !== l2.length || !near(l1[0], l2[0], 1e-3)) return false;
+    if (l1[1] && !(near(l1[1][0], l2[1][0], 1.5) && l1[1][1] === l2[1][1])) return false;
+    if (mixed && (json(q.nat) !== json(w.nat) || json(q.tone) !== json(w.tone))) return false;
+    if (!near(q.end, w.end, 10) || (q.end !== null && !near(q.fade, w.fade, 1))) return false;
+    if (mixed && (q.bell || w.bell)) {
+      const b = q.bell,
+        c = w.bell;
+      if (!b || !c || b.k !== c.k || b.every !== c.every || !near(b.g, c.g, 1e-3)) return false;
+      const strike = x => x.from + Math.max(0, Math.ceil((p + 1.5 - x.from) / x.every)) * x.every,
+        d = Math.abs(strike(b) - strike(c)),
+        begun = Math.max(b.from, c.from) < p + 1.5;
+      if (d > 1.5 && !(begun && Math.abs(d - b.every) < 1.5)) return false;
+    }
+    const breaths = m => (m.cue && cueEnds(m.cue) > p + 0.3 ? m.cue : null),
+      c1 = breaths(q),
+      c2 = breaths(w);
+    if (!!c1 !== !!c2) return false;
+    if (c1 && (c1.ev !== c2.ev || !near(c1.z, c2.z, 0.1) || ['type', 'v', 'f', 'drum'].some(k => c1[k] !== c2[k])))
+      return false;
+    const has = (l, h) => l.some(o => near(o[0], h[0], 1.5) && o[1] === h[1] && near(o[2], h[2], 0.01));
+    return w.hits.every(h => h[0] < p - 0.5 || has(q.hits, h)) && q.hits.every(h => h[0] < p + 1.5 || has(w.hits, h));
+  }
+  /* the time when all is over */
+  function over(q) {
+    const l = q.lv[q.lv.length - 1],
+      goes = (l[1] ?? l) > 0 && (Object.keys(q.nat).length || q.tone || q.bell);
+    let t = Math.max(q.last, goes ? (q.end ?? Infinity) : 0);
+    if (q.cue) t = Math.max(t, cueEnds(q.cue));
+    for (const h of q.hits) t = Math.max(t, h[0] + RING);
+    return t;
+  }
+  /* where a file that begins at a hands over to the next: where a breath begins, or between two strikes */
+  function seam(q, a, room) {
+    if (over(q) - a < room * 1.2) return null; /* no need */
+    const b = a + room;
+    if (q.cue && b < cueEnds(q.cue)) {
+      let s = 0;
+      for (const { t, x } of q.cue.ev) {
+        const p = q.cue.z + t;
+        if (p > b) break;
+        if (x.k === 'in' && !(x.from > 0.05) && p > a + 10) s = p;
+      }
+      return s || b;
+    }
+    const rung = p =>
+      q.hits.some(h => h[0] > p - 1 && h[0] < p + JOIN + 1) ||
+      (q.bell &&
+        q.bell.from < p + JOIN + 1 &&
+        (((p + JOIN + 1 - q.bell.from) % q.bell.every) + q.bell.every) % q.bell.every < JOIN + 2);
+    let p = b;
+    while (p > b - 40 && rung(p)) p--;
+    return p;
+  }
+
+  /* ----- the files ----- */
+  /* kind: 'new' out of silence, 'swap' in place of the file that plays, 'next' after it */
+  const fading = (q, p) => (q.end === null ? 1 : clamp((q.end - p) / q.fade, 0, 1) ** 1.8);
+  async function order(q, a, room, kind) {
+    const b = seam(q, a, room),
+      next = kind === 'next',
+      from = next && !solo ? a - EARLY : a,
+      to = b === null ? Math.max(over(q), a) + 0.5 : b + JOIN + 1.5,
+      /* the timer was set anew while it was fading: do not startle someone who is nearly asleep */
+      rise = kind === 'new' ? 0.03 : fading(q, a) > 2 * fading(cur.q, a) ? 2.5 : 0.3,
+      t = stamp(),
+      [blob, loud] = await work('mix', q, {
+        from,
+        to,
+        own: [next ? a : -Infinity, b ?? Infinity],
+        all: next ? null : [a, a + rise],
+        inn: kind === 'swap' ? null : [a, a + (!next ? 1 : solo ? 0.3 : JOIN)],
+        out: b === null ? null : [b, b + JOIN],
+      });
+    rate = Math.max(rate * 0.7, ((to - from) * 1000) / (stamp() - t));
+    return { q, a: from, b, to, loud, kind, url: URL.createObjectURL(blob), el: null, c: 0, live: false };
+  }
+  const off = e => {
+    e._off = true;
+    e._hum = false;
+    e.pause();
+  };
+  const drop = f => {
+    if (!f) return;
+    URL.revokeObjectURL(f.url);
+    if (f.el) f.el._f = null;
+  };
+  /* if the next file should fail to start, the layers may begin again. The breaths of a practice may not */
+  const looped = f => f.b !== null && !X;
+  function put(f) {
+    const e = els[cur && cur.el === els[1] ? 0 : 1];
+    if (e._f !== f) drop(e._f);
+    off(e);
+    e._f = f;
+    f.el = e;
+    e.loop = looped(f);
+    e.src = f.url;
+    e.load();
+  }
+  function start(f) {
+    if (!f.el) put(f);
+    old = null;
+    if (cur && cur !== f) {
+      if (cur.live) {
+        old = cur;
+        until = f.kind === 'next' ? cur.b + JOIN + 0.3 : Infinity;
+      } else off(cur.el);
+    }
+    if (nxt === f) nxt = null;
+    cur = f;
+    go();
+  }
+  /* has the programme moved on beyond the current file? Then start the right one */
+  function passed() {
+    const p = pos();
+    if (nxt && p > nxt.a + (solo ? 0 : EARLY + 1)) start(nxt);
+    else if (p > cur.to - 0.5) make(false);
+    else return false;
+    return true;
+  }
+  /* start the current file where the programme is, and look out for its first sound */
+  function go() {
+    if (passed()) return;
+    cur.live = false;
+    at = seen = stamp();
+    tries = 0;
+    reach();
+    push();
+    again(PATIENT);
+    clearInterval(poll);
+    poll = setInterval(() => (cur?.live || stamp() - at > 4000 ? clearInterval(poll) : mind()), 50);
+  }
+  function reach() {
+    const e = cur.el,
+      c = Math.max(0, pos() - cur.a);
+    cur.c = e.currentTime;
+    if (Math.abs(c - cur.c) > 0.25) e.currentTime = cur.c = c;
+  }
+  function push() {
+    const f = cur;
+    f.el._off = false;
+    f.el.play().catch(e => {
+      if (f !== cur || own || e.name === 'AbortError') return;
+      note('refused: ' + e.name);
+      if (e.name === 'NotAllowedError' && !document.hidden) giveUp(); /* it wants a tap */
+    });
+  }
+
+  /* a file that does not load is asked for again, and after some attempts another one is mixed */
+  function bad(e) {
+    const f = e._f;
+    if (!f || (f !== cur && f !== nxt)) return;
+    f.bad = (f.bad || 0) + 1;
+    note(`not loaded ${f.bad}`);
+    exact.set(() => {
+      if (e._f !== f || !e.error || (f !== cur && f !== nxt)) return;
+      if (f.bad < 6) {
+        e.load();
+        if (f === cur && !own) push();
+      } else if (f === nxt) {
+        drop(f);
+        nxt = null;
+        plan();
+      } else if (!own && !flying) ++spoilt > 2 ? giveUp() : make(false);
+    }, f.bad * 60);
+  }
+
+  /* ----- what should be playing? ----- */
+  function touch() {
+    if (!used) return;
+    clearTimeout(due);
+    if (wanted() && cur?.live && !own && X === practice) {
+      /* a slider may still be moving: wait for it, but not for long */
+      if (!due) since = stamp();
+      due = setTimeout(look, clamp(since + 900 - stamp(), 0, 250));
+      return;
+    }
+    due = 0;
+    if (asap) return;
+    asap = true;
+    queueMicrotask(look); /* once the current tap has set everything */
+  }
+  function look() {
+    clearTimeout(due);
+    due = 0;
+    asap = false;
+    if (!used) return;
+    if (!wanted()) return rest();
+    if (flying) {
+      dirty = true;
+      return;
+    }
+    const playing = !own && !!cur && cur.live && !cur.el.ended;
+    if (playing && X === practice && (old || (nxt && nxt.a - pos() < 1.5))) {
+      due = setTimeout(look, 500); /* not while one file hands over to another */
+      return;
+    }
+    const p = pos();
+    if (cur && p < cur.to - 1 && same(cur.q, want(p), p)) {
+      settle(p);
+      cur.el.loop = looped(cur);
+      if (own) {
+        own = false;
+        hold(2500, p);
+        go();
+      } else if (playing) plan();
+      return;
+    }
+    make(playing);
+  }
+  /* what was to come soon has a time now */
+  function settle(a) {
+    if (soon) first = a + 0.12;
+    soon = false;
+    hits = [...hits, ...timed(a)].filter(h => h[0] > a - RING);
+    calls = [];
+    practice = X;
+  }
+  async function make(playing) {
+    const id = ++job,
+      t = stamp(),
+      begins = !!X && X !== practice,
+      still = !playing || begins /* the programme waits for the file */,
+      a = pos() + (still ? 0 : lead),
+      q = want(a);
+    settle(a);
+    flying = true;
+    dirty = false;
+    clearTimeout(later);
+    drop(nxt);
+    nxt = null;
+    own = false;
+    if (still) hold(12000, a);
+    if (!playing) at = t;
+    const f = await order(q, a, still ? clamp(rate * 0.5, 45, LONG) : SHORT, playing ? 'swap' : 'new');
+    if (id !== job) return drop(f);
+    if (still) hold(2500);
+    else {
+      lead += (clamp((stamp() - t) / 1000 + 0.25, 0.4, 2) - lead) * 0.5;
+      await new Promise(ok => setTimeout(ok, (a - pos()) * 1000 - 80));
+      if (id !== job) return drop(f);
+    }
+    flying = false;
+    if (dirty && !playing && !same(q, want(a), a)) {
+      drop(f);
+      return look(); /* out of date before it was heard */
+    }
+    start(f);
+  }
+  /* the file that follows, once this one has settled */
+  function plan() {
+    clearTimeout(later);
+    if (cur.b === null || nxt) return;
+    later = setTimeout(async () => {
+      const f = cur,
+        id = job;
+      if (own || flying || nxt || !f) return;
+      const g = await order(want(pos()), f.b, LONG, 'next');
+      if (id !== job || cur !== f || own || nxt) return drop(g);
+      nxt = g;
+      mind();
+      later = setTimeout(mind, (g.a - pos()) * 1000 + 20);
+    }, 2000);
+  }
+
+  /* ----- is it playing? ----- */
+  function mind() {
+    if (!used || own || !cur) return;
+    const f = cur,
+      e = f.el,
+      n = stamp(),
+      c = e.currentTime;
+    if (!e.paused && Math.abs(c - f.c) > 0.04) {
+      if (dark) dark.s += Math.max(0, c - f.c);
+      if (c < f.c - 5 && e.loop) {
+        /* it has begun again, because the next one was not to be had */
+        const len = f.to - f.a;
+        f.a += len;
+        f.b += len;
+        f.to += len;
+        drop(nxt);
+        nxt = null;
+        note('once more');
+        plan();
+      }
+      f.c = c;
+      seen = n;
+      if (!f.live) alive();
+      else if (held === null && Math.abs(f.a + c - pos()) > 0.12) run(f.a + c);
+      if (f.live && n - rose > 5000) fine = true;
+      if (f.live && S.miss && n - rose > 60000) {
+        S.miss = 0;
+        save();
+      }
+      if (f.live && lost && n - rose > 2000) {
+        lost = false;
+        brief = 0;
+        watch();
+      }
+    }
+    if (f !== cur || !f.live) return;
+    if (old && pos() >= until) {
+      off(old.el);
+      old = null;
+      plan();
+    }
+    if (nxt && !old) {
+      if (!nxt.el) put(nxt);
+      if (pos() >= nxt.a) return start(nxt);
+    }
+    if (e.ended) {
+      if (!wanted()) rest();
+      else if (f.b !== null && !flying && n - seen > 1500) make(false);
+      return;
+    }
+    if (!e.paused && n - seen < 900) {
+      doubt = 0;
+      return;
+    }
+    const s = phone();
+    if (document.hidden && e.paused && !e.error && s && s !== 'interrupted' && !mum && n - struck > 2000) {
+      /* nobody has taken the sound: the headphones came off, and it must not go on through the speaker */
+      doubt ||= n;
+      if (n - doubt < 450) return void setTimeout(mind, 460 - (n - doubt));
+      doubt = 0;
+      note('paused outside the page');
+      return watch('pause');
+    }
+    cut();
+  }
+  /* there it is */
+  function alive() {
+    const f = cur,
+      n = stamp();
+    if (pos() - f.a - f.c > 3 && n - sought > 2000) {
+      /* the phone has started it again by itself, where it stopped a while ago */
+      sought = n;
+      resume();
+      return;
+    }
+    f.live = worked = true;
+    spoilt = 0;
+    if (brief < 3) lost = false;
+    exact.clear(pend);
+    doubt = 0;
+    rose = n;
+    run(f.a + f.c);
+    note('sound');
+    if (old && until === Infinity) {
+      until = pos() + 0.25;
+      setTimeout(mind, 260);
+    } else if (old?.el.paused) solo = true;
+    for (const e of els)
+      if (e !== f.el && e !== old?.el) {
+        /* the quiet loop. If this start has silenced it, the phone plays one at a time */
+        if (e._hum && e.paused && cutAt < at) solo = true;
+        off(e);
+      }
+    watch();
+    if (dirty) {
+      dirty = false;
+      touch();
+    } else if (!old) plan();
+  }
+  /* the phone has taken the sound away */
+  function cut() {
+    const n = stamp();
+    note(`cut after ${((n - rose) / 1000).toFixed(1)} s`);
+    cur.live = false;
+    brief = n - rose < 2000 ? brief + 1 : 0;
+    cuts = [...cuts.filter(t => n - t < 120000), n];
+    cutAt = n;
+    doubt = 0;
+    tries = 0;
+    if (old) {
+      if (until !== Infinity && pos() < until - 1.8) {
+        nxt = cur; /* its layers can hardly be heard yet: go on with the old file */
+        cur = old;
+        cur.live = false;
+        cur.c = cur.el.currentTime;
+      } else off(old.el);
+      old = null;
+    }
+    hold(1500, cur.a + cur.c);
+    if (!document.hidden) {
+      if (cuts.length > 2 && !told) {
+        told = true;
+        watch('often');
+      }
+      if (phone()) setTimeout(() => (mum = struck < n - 1500), 400);
+    }
+    again(QUICK);
+  }
+  /* the new file has not started yet, but the one before still plays */
+  const covered = () => !!old && !old.el.paused;
+  /* the phone does not let go of the sound. The app keeps trying, and a tap may help */
+  function tell() {
+    if (lost || document.hidden || covered()) return;
+    lost = true;
+    watch('lost');
+  }
+  function again(gaps) {
+    exact.clear(pend);
+    if (gaps === PATIENT && tries >= gaps.length && !document.hidden) {
+      if (!worked) return giveUp();
+      tell();
+    }
+    /* cut right after every start: that is a stutter, and worse than silence. So say it, slow down, and end it in time */
+    if (brief > 8) return giveUp();
+    if (brief > 2) tell();
+    const calm = brief < 3 ? 0 : Math.min(3000 * 2 ** (brief - 3), document.hidden ? 4000 : 30000);
+    pend = exact.set(
+      () => {
+        if (!used || own || !cur || cur.live || flying) return;
+        if (document.hidden && !covered() && stamp() - Math.max(at, cutAt) > 600000) return giveUp();
+        tries++;
+        if (resume()) return;
+        if (tries === 5) tell();
+        again(gaps);
+      },
+      Math.max(calm, gaps[tries] ?? Math.min(30000, 5000 * 2 ** (tries - gaps.length))),
+    );
+  }
+  /* start the sound again where the programme is now. Gives true if that is another file */
+  function resume() {
+    const e = cur.el;
+    if (passed()) return true;
+    tried = stamp();
+    if (!e.paused) off(e);
+    if (e.error || (tries > 3 && tries % 2)) e.load(); /* perhaps the player itself has got stuck */
+    reach();
+    push();
+    if (tries < 5) exact.set(mind, 90);
+    return false;
+  }
+  function giveUp() {
+    exact.clear(pend);
+    for (const e of els) off(e);
+    lost = true;
+    refused = !worked;
+    note('gave up');
+    watch('lost');
+  }
+  function rest() {
+    if (own) return;
+    const p = cur?.live && held === null ? cur.a + cur.el.currentTime : pos();
+    own = true;
+    lost = flying = false;
+    job++;
+    old = null;
+    for (const t of [due, later]) clearTimeout(t);
+    exact.clear(pend);
+    clearInterval(poll);
+    due = 0;
+    for (const e of els || []) off(e);
+    if (cur) cur.live = false;
+    hold(Infinity, p);
+    note('rest');
+    watch();
+  }
+
+  /* ----- taps and the phone's own events ----- */
+  /* media elements touched by a tap may start later on without one. The quiet loop fills the time until the file is there */
+  function fresh() {
+    for (const e of els || []) off(e);
+    els = [0, 1].map(() => {
+      const e = new Audio(quiet());
+      e.setAttribute('playsinline', '');
+      e._off = true;
+      for (const t of ['playing', 'pause', 'ended', 'timeupdate'])
+        e.addEventListener(t, () => cur && e === cur.el && !(t === 'pause' && e._off) && mind());
+      e.addEventListener('error', () => bad(e));
+      /* a place can only be looked up now */
+      e.addEventListener('loadedmetadata', () => cur && e === cur.el && !cur.live && !own && reach());
+      return e;
+    });
+    const [e] = els;
+    e.loop = true;
+    e.play().then(
+      () => (e._hum = !e.paused),
+      () => {},
+    );
+    els[1].load();
+    old = null;
+    if (nxt) nxt.el = null;
+    if (!cur) return;
+    const f = cur;
+    cur = null;
+    put(f);
+    cur = f;
+    f.live = false;
+  }
+  function unlock() {
+    try {
+      if (navigator.audioSession) navigator.audioSession.type = 'playback';
+    } catch (_) {}
+    const tap = !document.hidden && navigator.userActivation?.isActive !== false,
+      renew = !els || (tap && lost);
+    if (renew) fresh();
+    const stuck = !own && !!cur && !cur.live && !flying && (renew || lost || cutAt > at);
+    lost = false;
+    brief = tries = 0;
+    if (stuck) go();
+    exact.ready();
+    claim();
+    return true;
+  }
+  function apply(late) {
+    const k = S.bell.on && on && !mute ? myBell() + '|' + S.bell.every : '';
+    if (k !== bellKey) {
+      bellKey = k;
+      soon = !late;
+      if (late) first = pos() + S.bell.every;
+    }
+    touch();
+    clearTimeout(warmT);
+    if (!wanted()) warmT = setTimeout(warm, 400);
+  }
+  /* have the slow parts ready before they are needed */
+  let warmT = 0;
+  const warm = () =>
+    work('warm', Object.keys(S.nature), [
+      myBell(),
+      ...(S.guide.type === 'bell' ? ['in', 'out', 'hold'].map(k => E0.small(S.f, k)) : []),
+    ]);
+  /* and find out how fast this phone is: the second run counts */
+  async function prepare() {
+    await warm();
+    const q = { ...want(0), nat: Object.fromEntries(Object.keys(S.nature).map(k => [k, 0.3])), lv: [1] };
+    for (let i = 0; i < 2 && !rate; i++) {
+      const t = stamp();
+      await work('mix', q, { from: 0, to: 20, own: [0, 20] });
+      if (i) rate ||= 20000 / (stamp() - t);
+    }
+  }
+  function away() {
+    dark = cur?.live && !own ? { s: 0, t: Date.now(), due: 5000 } : null;
+    note('screen off');
+  }
+  /* the screen is back. Tell if the sound had ended right when it went off */
+  function home() {
+    mind();
+    const d = dark;
+    dark = null;
+    if (own || !wanted()) return '';
+    note(`screen on, ${d ? d.s.toFixed(0) : '?'} s of sound meanwhile`);
+    if (T.end && !T.remain()) return '';
+    if (cur && !flying && !cur.live) {
+      brief = 0;
+      lost = false;
+      go();
+    }
+    return d && Date.now() - d.t > 5000 && d.s < 1 ? 'both' : '';
+  }
+  /* pause was pressed outside the page: by a person, or by the browser because the phone has taken the sound */
+  function asked(pause) {
+    const n = stamp();
+    note('pause from outside');
+    if (own || !wanted() || (cur && !cur.live && !flying && n - Math.max(at, cutAt, tried) > 1500)) return pause();
+    setTimeout(() => {
+      if (own || !wanted()) return;
+      /* nothing has happened to the sound: that was a person */
+      if (cur?.live && !cur.el.paused && Math.max(at, cutAt, tried, struck) < n && n - rose > 1500) pause();
+      else mind();
+    }, 300);
+  }
+  /* play was pressed outside the page, or the phone gives the sound back */
+  function nudge() {
+    mind();
+    if (!used || own || !wanted() || !cur || cur.live || flying) return false;
+    if (!cur.el.paused && stamp() - Math.max(at, tried) < 1200) return true; /* it has only just been started */
+    lost = false;
+    tries = 0;
+    if (!resume()) again(QUICK);
+    return true;
+  }
+  navigator.audioSession?.addEventListener?.('statechange', () => {
+    const gone = phone() === 'interrupted';
+    if (gone) {
+      struck = stamp();
+      mum = false;
+    }
+    if (!used || own) return;
+    note('phone');
+    mind();
+    if (!gone && cutAt > at) nudge();
+  });
+
+  return {
+    pos,
+    note,
+    unlock,
+    away,
+    home,
+    asked,
+    nudge,
+    touch,
+    apply,
+    prepare,
+    play(level = 1) {
+      unlock();
+      note('play');
+      on = true;
+      lvl = level;
+      apply();
+      watch();
+      return true;
     },
-    get nodes() {
-      return { lim, out, mixG, timerG, an, layers, strikes, tone };
+    stop() {
+      note('stop');
+      on = lost = false; /* the rhythm of the bell is kept: play then goes on at once with the same file */
+      touch();
+      watch();
+    },
+    level(v) {
+      if (!on) return;
+      lvl = v;
+      touch();
+    },
+    hushBell(v) {
+      mute = v;
+      if (on) apply(!v);
+      else bellKey = '';
+    },
+    cueOn: touch,
+    cueCut: touch,
+    cueEnd: touch,
+    chime(n = 1, v = 1) {
+      unlock();
+      for (let i = 0; i < n; i++) calls.push([i * 4.2, myBell(), bellIn(v)]);
+      touch();
+    },
+    /* silence while the dial is turned: two tones side by side would clash */
+    tune(v) {
+      v = v && on && S.tone.on;
+      if (v === tuning) return;
+      tuning = v;
+      touch();
+    },
+    tick() {
+      if (own) for (const e of els || []) if (!e.paused) off(e);
+      mind();
+      if (dark && Date.now() - dark.t > dark.due) {
+        dark.due *= 2;
+        note(`screen still off, ${dark.s.toFixed(0)} s of sound`);
+      }
+    },
+    loud: () => (cur?.live && !own ? cur.loud[Math.floor(cur.el.currentTime / E0.STEP)] || 0 : 0),
+    yield() {
+      if (!used || own) return;
+      watch('pause');
+      rest();
+    },
+    on: fn => {
+      watch = fn;
+    },
+    /* hand everything over to the live engine, inside a tap */
+    leave() {
+      const p = pos();
+      rest();
+      used = false;
+      run(p);
+      return { on, lvl, mute };
+    },
+    get used() {
+      return used;
+    },
+    set used(v) {
+      if (used === v) return;
+      if (!v) rest();
+      used = v;
+      v ? hold(Infinity) : run();
+    },
+    /* files get nowhere on this phone: they never play, or are cut at once every time */
+    get broken() {
+      return refused || (lost && brief > 2 && !fine);
+    },
+    get playing() {
+      return on;
+    },
+    get wanted() {
+      return wanted();
+    },
+    get lost() {
+      return lost;
+    },
+    get slow() {
+      return on && !own && !cur?.live && !lost && stamp() - Math.max(at, cutAt) > 900;
     },
   };
+})();
+
+/* ----- one set of controls for both ----- */
+const A = (() => {
+  const now = () => (Tape.used ? Tape : Live),
+    both = {};
+  for (const k of ['stop', 'apply', 'level', 'hushBell', 'cueOn', 'cueCut', 'cueEnd', 'away', 'home', 'asked', 'note'])
+    both[k] = (...a) => now()[k](...a);
+  /* files get nowhere on this phone: the next tap goes on with the live engine */
+  function change() {
+    if (!Tape.used || !Tape.broken) return;
+    const { on, lvl, mute } = Tape.leave();
+    standIn = true;
+    Live.unlock();
+    Live.hushBell(mute);
+    if (on) Live.play(lvl, 0.5);
+    if (X && !X.over && !X.paused) {
+      Live.cueOn();
+      X.off = null;
+    }
+    if (T.end) T.book();
+  }
+  for (const k of ['unlock', 'play', 'chime'])
+    both[k] = (...a) => {
+      change();
+      return now()[k](...a);
+    };
+  /* single sounds and the dial are always live */
+  for (const k of ['strike', 'cuePhase', 'cueBell', 'pump', 'probe']) both[k] = Live[k];
+  const turning = () => Tape.used && Live.ctx?.state === 'running' && Tape.tune(true);
+  return Object.defineProperties(
+    {
+      ...both,
+      /* a tap on the tuner */
+      ready: () => Live.unlock(),
+      humOn() {
+        Live.humOn();
+        turning();
+      },
+      humTo() {
+        Live.humTo();
+        turning();
+      },
+      humOff() {
+        Live.humOff();
+        if (Tape.used) Tape.tune(false);
+      },
+      loud: () => Math.max(Live.loud(), Tape.used ? Tape.loud() : 0),
+      prepare() {
+        if (Tape.used) Tape.prepare();
+        Live.prepare(!Tape.used);
+      },
+      /* after the sound check */
+      settle(ok) {
+        const way = Live.settle(ok);
+        Tape.used = apple && S.file;
+        return way;
+      },
+      nudge: Tape.nudge,
+      yield() {
+        Tape.yield();
+        Live.yield();
+      },
+      /* the sleep timer has changed: in a file its fade is mixed in */
+      timed() {
+        if (Tape.used) Tape.touch();
+      },
+      /* a practice goes by this clock, ms */
+      clock: () => Tape.pos() * 1000,
+      tick() {
+        if (Tape.used) {
+          Tape.tick();
+          T.check();
+        }
+        Live.tick();
+      },
+      on(fn) {
+        Live.on(fn);
+        Tape.on(fn);
+      },
+    },
+    Object.fromEntries([
+      ...['playing', 'wanted', 'lost', 'slow'].map(k => [k, { get: () => now()[k] }]),
+      ['ctx', { get: () => (Tape.used ? null : Live.ctx) }],
+      ['timerG', { get: () => Live.timerG }],
+    ]),
+  );
 })();
 
 /* ---------- sleep timer ----------
@@ -3051,6 +4456,7 @@ const T = {
   },
   /* drop the booked fade and stay at the volume it has reached */
   freeze() {
+    A.timed();
     if (!A.ctx) return null;
     const g = A.timerG.gain,
       v = g.value;
@@ -3510,7 +4916,7 @@ const pauseAny = () => (X ? !X.paused && sPause() : pauseMix());
 function silenced() {
   if (document.hidden || !A.lost) return;
   if (X && !X.over && !X.paused) {
-    A.byTap();
+    byTap();
     return toast('เครื่องตัดเสียง ฝึกต่อตามภาพได้เลย แตะกลางจอหนึ่งครั้งเพื่อเปิดเสียง', 8000);
   }
   toast('เครื่องหยุดเสียงไว้ ถ้าเป็นซ้ำ ลองปิดแอปหรือแท็บ\u200bอื่นที่ใช้เสียง แล้วแตะเล่นอีกครั้ง', 8000);
@@ -3519,6 +4925,7 @@ A.on(e => {
   if (e === 'pause') pauseAny();
   sync();
   if (e === 'lost') silenced();
+  if (e === 'often') toast('เครื่องตัดเสียงเป็นระยะ แอปเปิดเสียงกลับให้เอง ถ้าเป็นบ่อย ลองปิดแอปหรือแท็บ\u200bอื่นที่ใช้เสียง', 8000);
 });
 
 /* keep the screen on during practice and on the night screen */
@@ -3627,7 +5034,7 @@ function makePlan(p, s) {
   for (let r = 0; r < n; r++) for (const x of pl.c) ev.push({ t: r * pl.len + x.at, x });
   return { ...pl, n, total: n * pl.len, ev };
 }
-const sNow = () => (X.paused ? X.at : (performance.now() - X.t0) / 1000);
+const sNow = () => (X.paused ? X.at : (A.clock() - X.t0) / 1000);
 function begin(p, s) {
   if (dlg.open) dlg.close();
   if (X) return;
@@ -3639,7 +5046,7 @@ function begin(p, s) {
     p,
     s,
     pl: makePlan(p, s),
-    t0: performance.now() + LEAD * 1000,
+    t0: A.clock() + LEAD * 1000,
     paused: false,
     over: false,
     was,
@@ -3821,7 +5228,7 @@ function sPause() {
     const pl = X.pl,
       t = X.p.kind || X.at < 0 ? X.at : Math.floor(X.at / pl.len) * pl.len - 2.6;
     X.paused = false;
-    X.t0 = performance.now() - t * 1000;
+    X.t0 = A.clock() - t * 1000;
     X.off = null;
     X.said = -1;
     A.cueOn();
@@ -4066,7 +5473,7 @@ function openAbout() {
   sheet(
     'วิธีใช้',
     `<h3>ก่อนนอน</h3><ol><li>กดเริ่มในหน้าวันนี้ หรือกดเล่นที่แถบล่าง</li><li>แตะรูปนาฬิกาเพื่อตั้งเวลาปิด เสียงจะค่อยๆ เบาลงจนเงียบ</li><li>แตะรูปพระจันทร์ จอจะดำสนิทและไม่ล็อกเองจนกว่าเสียงจะปิด</li></ol>
-   <h3>บน iPhone</h3><ul><li>เสียงออกได้แม้เปิดโหมดเงียบ ปรับดังเบาด้วยปุ่มข้างเครื่อง</li><li>ปิดจอแล้วเสียงเล่นต่อได้บน iOS 17.5 ขึ้นไป ถ้าเสียงหยุด ให้เปิดใน Safari แทนการเปิดในแอปอื่น หรือใช้หน้าจอพระจันทร์</li><li>เสียบชาร์จไว้เมื่อใช้หน้าจอพระจันทร์ทั้งคืน</li></ul><button class="strike" data-act="log" style="margin:10px 10px 0 0">เสียงหยุดเอง ดูบันทึก</button><button class="strike" data-act="test" style="margin-top:10px">ตรวจเสียงเครื่องนี้</button>
+   <h3>บน iPhone</h3><ul><li>เสียงออกได้แม้เปิดโหมดเงียบ ปรับดังเบาด้วยปุ่มข้างเครื่อง</li><li>ปิดจอแล้วเสียงเล่นต่อ ถ้าเสียงหยุดไปเลย ให้เปิดใน Safari แทนการเปิดในแอปอื่น หรือใช้หน้าจอพระจันทร์</li><li>ถ้าเครื่องหรือแอปอื่นตัดเสียง แอปนี้จะเปิดเสียงกลับให้เอง จะฟังหรืออัดเสียงในแอปอื่น ให้กดพักที่นี่ก่อน</li><li>เสียบชาร์จไว้เมื่อใช้หน้าจอพระจันทร์ทั้งคืน</li></ul><button class="strike" data-act="log" style="margin:10px 10px 0 0">เสียงหยุดเอง ดูบันทึก</button><button class="strike" data-act="test" style="margin-top:10px">ตรวจเสียงเครื่องนี้</button>
    <h3>จูนความถี่</h3><p>ลากแป้นหรือแตะตัวเลขแล้วพิมพ์ค่าที่ต้องการ 20–2,000 Hz ละเอียด 0.1 Hz ระฆังและคลื่นความถี่ใช้ค่าเดียวกัน แตะขันเพื่อลองฟัง</p>
    <h3>เรื่องที่ควรรู้</h3><ul><li>การหายใจช้ามีหลักฐานหนักแน่นที่สุดในแอปนี้</li><li>เสียงธรรมชาติช่วยลดความเครียดและความรำคาญได้ในงานทบทวนปี 2021</li><li>ตัวเลขความถี่อย่าง 432 หรือ 528 Hz ยังไม่มีหลักฐานว่าพิเศษกว่าค่าอื่น</li><li>Binaural ช่วยความกังวลได้บ้างในบางงาน แต่เรื่องปรับคลื่นสมองยังไม่ลงตัว</li></ul>${refs([R.lab, R.nat, R.bin2, R.bin, R.bowl, R.noise])}
    <p class="warn">ใช้เพื่อการผ่อนคลาย ไม่ใช่การรักษา หากมีโรคหัวใจ ลมชัก โรคปอด หรือตั้งครรภ์ ปรึกษาแพทย์ก่อนฝึกกลั้นหายใจ</p>
@@ -4085,10 +5492,10 @@ function openLog() {
 /* ----- does this phone let the sound play on? -----
    Four ways to play, one after another. The page of results is meant to be sent on as a screenshot. */
 const WAYS = [
-    [3, 'ไฟล์เสียงธรรมดา'],
-    [0, 'เสียงของแอป แบบปกติ'],
-    [1, 'เสียงของแอป แบบเดี่ยว'],
-    [2, 'เสียงของแอป ผ่านตัวเล่นสื่อ'],
+    [3, 'ไฟล์เสียง'],
+    [0, 'เสียงสด แบบปกติ'],
+    [1, 'เสียงสด แบบเดี่ยว'],
+    [2, 'เสียงสด ผ่านตัวเล่นสื่อ'],
   ],
   TEST = 20;
 let test = null;
@@ -4105,7 +5512,7 @@ async function runTest(b) {
   if (test?.tap) return test.tap(); /* a tap to go on after a cut */
   if (X && !X.paused) sPause();
   if (A.playing) pauseMix();
-  if (!A.unlock()) return toast('เบราว์เซอร์นี้เล่นเสียงของแอปไม่ได้');
+  if (!A.ready()) return toast('เบราว์เซอร์นี้เล่นเสียงของแอปไม่ได้');
   const t = (test = { ok: {}, tap: null }),
     end = $('#verdict');
   end.textContent = '';
@@ -4128,7 +5535,7 @@ async function runTest(b) {
       await new Promise(ok => (t.tap = ok));
       t.tap = null;
       if (!testing(t)) break;
-      A.unlock();
+      A.ready();
     }
   }
   wake(false);
@@ -4143,8 +5550,8 @@ async function runTest(b) {
       : own
         ? 'เลือกวิธีที่เล่นต่อเนื่องให้แล้ว กลับไปใช้แอปได้เลย'
         : t.ok[3]
-          ? 'เครื่องนี้ยอมให้เล่นเฉพาะไฟล์เสียงธรรมดา'
-          : 'ถูกตัดทุกวิธี แม้แต่ไฟล์เสียงธรรมดา น่าจะมีแอปหรือการตั้งค่าอื่นในเครื่องที่แย่งเสียง') +
+          ? `เครื่องนี้เล่นต่อเนื่องได้เฉพาะแบบไฟล์เสียง${apple ? ' แอปเลือกวิธีนี้ให้แล้ว' : ''}`
+          : `ถูกตัดทุกวิธี แม้แต่ไฟล์เสียง น่าจะมีแอปหรือการตั้งค่าอื่นในเครื่องที่แย่งเสียง${apple ? ' ระหว่างนี้แอปจะคอยเปิดเสียงกลับให้เอง' : ''}`) +
     `<br><small class="mute">ถ่ายภาพหน้าจอนี้ส่งให้ผู้ดูแลแอปได้ (วิธี ${way}, ${navigator.audioSession?.type || 'ไม่มี session'}${os ? ', iOS ' + os[1].replace(/_/g, '.') : ''}${navigator.standalone ? ', หน้าจอโฮม' : ''})</small>`;
   b.disabled = false;
   b.textContent = 'ตรวจอีกครั้ง';
@@ -4315,7 +5722,7 @@ function settle() {
   $('#tuner').addEventListener(
     'touchend',
     () => {
-      if (moved || drag) A.unlock();
+      if (moved || drag) A.ready();
     },
     { passive: true },
   );
@@ -4395,7 +5802,7 @@ document.addEventListener(
   'touchend',
   e => {
     const b = e.target.closest?.('.hz .stp');
-    if (b) A.unlock();
+    if (b) A.ready();
   },
   { passive: true },
 );
@@ -4700,7 +6107,7 @@ document.addEventListener('input', e => {
         A.apply(true);
         A.strike();
       }, 350);
-    } else if (el.id !== 'r-guide') A.apply();
+    } else A.apply();
     if (el.id === 'r-beat' || el.id === 'r-warm') syncF();
   }
   save();
@@ -4782,6 +6189,7 @@ if (navigator.mediaSession)
       'play',
       () => {
         A.note('play from outside');
+        if (A.nudge()) return;
         if (X) X.paused && sPause();
         else if (!A.playing || A.lost) playMix(); /* the phone presses it too, when it gives the sound back */
       },
