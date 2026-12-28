@@ -1867,6 +1867,7 @@ const S = (() => {
       : [],
     ack: d.ack && typeof d.ack === 'object' ? d.ack : {},
     far: d.far === true /* the way out through a media element has played on with this iPhone's screen off */,
+    way: one(d.way, [0, 1, 2], 0) /* the way out that this iPhone leaves alone, see the audio engine */,
     log,
     opt,
   };
@@ -2117,7 +2118,9 @@ const A = (() => {
      ignores the request inside another site's frame) or the sound leaves through a media element. It can also cut the
      sound at any other time, often right after a start, and may need seconds to switch its audio on.
      So the audio clock is watched. A start that is cut short is made again, each time by another way out:
-     0 straight out with the quiet loop beside it, 1 straight out alone, 2 through a media element. */
+     0 straight out with the quiet loop beside it, 1 straight out alone, 2 through a media element.
+     Sound that played for a while and is then cut comes back by the next way at once, up to LATE times after a tap.
+     The way that plays on for a minute after that is kept for the next visits. */
   const apple = 'GestureEvent' in window && navigator.maxTouchPoints > 1;
   let way = null,
     hit = -1e9 /* the last tap that asked for sound */,
@@ -2133,19 +2136,21 @@ const A = (() => {
     lost = false /* the phone keeps the sound off, only a tap helps */,
     own = false /* put to sleep by the app or by a person */,
     beaten = false /* the way through a media element has failed too */,
-    tries = 0,
+    tries = 0 /* starts cut short in a row */,
+    lates = 0 /* cuts after a good while, since the last tap */,
     patience = 0,
     pend = 0,
     quick = 0,
     due = 0;
-  const stamp = () => performance.now(),
+  const LATE = 6,
+    stamp = () => performance.now(),
     wanted = () => playing || !!cue,
     /* too soon for a person to have pressed pause */
     early = () => stamp() - (document.hidden ? hid : Math.max(hit, rose)) < 1500,
     barred = () =>
       navigator.audioSession?.type !== 'playback' ||
       !CSS.supports('text-wrap', 'balance') /* came with 17.5 */,
-    usual = () => (apple && (S.far || barred()) ? 2 : 0);
+    usual = () => (!apple ? 0 : S.far || barred() ? 2 : S.way);
   const still = () => {
     const c = ctx.currentTime;
     if (c !== seenC) {
@@ -2183,7 +2188,7 @@ const A = (() => {
     aim(sink);
     spk.play().catch(e => {
       plain();
-      if (e.name === 'NotAllowedError') addEventListener('touchend', bare, { passive: true }); /* it wants a tap */
+      if (e.name === 'NotAllowedError') byTap(); /* it wants a tap */
     });
     setTimeout(() => spk.readyState < 2 && plain(), 2000);
   }
@@ -2193,6 +2198,7 @@ const A = (() => {
     removeEventListener('touchend', bare);
     if (wanted()) unlock();
   }
+  const byTap = () => addEventListener('touchend', bare, { passive: true });
   function start(ms = 4400) {
     at = seenT = stamp();
     seenC = ctx.currentTime;
@@ -2216,6 +2222,12 @@ const A = (() => {
       n = stamp();
     if (!apple || own || !wanted()) return;
     if (ctx.state === 'running' && gone < 900) {
+      if (heard && (tries || lates) && !document.hidden && n - rose > 60000) {
+        tries = lates = 0;
+        S.way = way;
+        save();
+        note('keeps this way');
+      }
       if (!ran || heard) return;
       heard = true;
       lost = false;
@@ -2224,9 +2236,15 @@ const A = (() => {
       return;
     }
     if (lost || pend || (!ran && n - at < patience)) return;
+    const late = heard && !document.hidden && n - rose > 4000;
     heard = false;
+    if (late && lates < LATE) {
+      lates++;
+      tries = 0;
+      turn();
+    }
     /* with the screen off only what the lock itself has cut: later on the sound may belong to a call or another app */
-    if (document.hidden ? !tries && n - hid < 3000 : tries < 3 && n - hit < 9000) {
+    if (document.hidden ? !tries && n - hid < 3000 : tries < 3 && (late ? lates < LATE : lates || n - hit < 9000)) {
       pend = setTimeout(again, 350);
       watch();
     } else giveUp();
@@ -2237,6 +2255,16 @@ const A = (() => {
     note('gave up');
     watch('lost');
   }
+  /* on to the next way out */
+  function turn() {
+    if (way === 2) {
+      beaten = true;
+      S.far = false;
+    }
+    if (S.way === way) S.way = 0;
+    save();
+    way = (way + 1) % 3;
+  }
   function again() {
     pend = 0;
     const says = ctx.state === 'running',
@@ -2244,18 +2272,13 @@ const A = (() => {
     if (!wanted() || (says && still() < 300)) return;
     if (says && !fresh) return giveUp(); /* its clock stands still, and starting it again would do nothing */
     let anew = says || !ran || stamp() - hit > 2500; /* after a slow start this is the last chance for a new one */
-    if ((tries++ || (way === 2 && !S.far)) && !document.hidden) {
-      if (way === 2) {
-        beaten = true;
-        S.far = false;
-        save();
-      }
-      way = (way + 1) % 3;
+    if ((tries++ || (way === 2 && !S.far && S.way !== 2 && !lates)) && !document.hidden) {
+      turn();
       anew = true;
     }
     if (anew && fresh) renew();
     start(3000);
-    note('again ' + tries);
+    note(`again ${tries}, late ${lates}`);
   }
   /* start over with a new context in place of the one the phone has let go of. Needs a recent tap */
   function renew() {
@@ -2285,7 +2308,7 @@ const A = (() => {
       c = ctx && ctx.currentTime,
       soon = early();
     note('pause from outside');
-    if (!apple || !wanted() || n - Math.max(hit, at, hid) > 8000) return pause();
+    if (!apple || !wanted() || (document.hidden && n - Math.max(hit, at, hid) > 8000)) return pause();
     setTimeout(() => {
       if (!wanted()) return;
       if (cutAt >= n || ctx.state !== 'running' || ctx.currentTime - c < 0.1) mind();
@@ -2325,29 +2348,33 @@ const A = (() => {
     return cut ? (beaten ? 'both' : 'first') : '';
   }
 
+  /* a sound file made on the spot: f gives the level at each sample */
+  const file = (sec, f) => {
+    const R = 8000,
+      n = R * sec,
+      d = new DataView(new ArrayBuffer(44 + n * 2)),
+      w = (o, t) => [...t].forEach((c, i) => d.setUint8(o + i, c.charCodeAt(0)));
+    w(0, 'RIFF');
+    d.setUint32(4, 36 + n * 2, true);
+    w(8, 'WAVEfmt ');
+    d.setUint32(16, 16, true);
+    d.setUint16(20, 1, true);
+    d.setUint16(22, 1, true);
+    d.setUint32(24, R, true);
+    d.setUint32(28, R * 2, true);
+    d.setUint16(32, 2, true);
+    d.setUint16(34, 16, true);
+    w(36, 'data');
+    d.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) d.setInt16(44 + i * 2, f(i, i / R) * 32767, true);
+    return URL.createObjectURL(new Blob([d], { type: 'audio/wav' }));
+  };
   /* a quiet looping media element: keeps older iPhones on the media channel and gives the lock screen something to control */
   let loop = '';
   function anchor() {
     if (!loop)
       try {
-        const n = 8000 * 12,
-          b = new Uint8Array(44 + n).fill(128),
-          d = new DataView(b.buffer),
-          w = (o, s) => [...s].forEach((c, i) => (b[o + i] = c.charCodeAt(0)));
-        w(0, 'RIFF');
-        d.setUint32(4, 36 + n, true);
-        w(8, 'WAVEfmt ');
-        d.setUint32(16, 16, true);
-        d.setUint16(20, 1, true);
-        d.setUint16(22, 1, true);
-        d.setUint32(24, 8000, true);
-        d.setUint32(28, 8000, true);
-        d.setUint16(32, 1, true);
-        d.setUint16(34, 8, true);
-        w(36, 'data');
-        d.setUint32(40, n, true);
-        for (let i = 44; i < b.length; i++) b[i] = 128 + (i % 97 === 0 ? 1 : 0);
-        loop = URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+        loop = file(12, i => (i % 97 ? 0 : 1 / 128));
       } catch (_) {
         return;
       }
@@ -2357,6 +2384,22 @@ const A = (() => {
       keep.setAttribute('playsinline', '');
     }
     keep.play()?.catch?.(() => {});
+  }
+
+  /* the app is easily open in several tabs, and an iPhone may let them take the sound from each other: the last one plays */
+  const copies = window.BroadcastChannel ? new window.BroadcastChannel('ning') : null;
+  if (copies)
+    copies.onmessage = () => {
+      if (!ctx) return;
+      note('plays in another tab');
+      if (wanted()) watch('pause');
+      hush();
+    };
+  function hush() {
+    own = true;
+    ctx.suspend().catch(() => {});
+    keep && keep.pause();
+    spk && spk.pause();
   }
 
   /* must be called inside a tap */
@@ -2374,11 +2417,78 @@ const A = (() => {
     if (apple && !spk) (spk = new Audio()).load(); /* prepared inside a tap, it may start later on without one */
     busy = Math.max(busy, ctx.currentTime + 4);
     hit = stamp();
-    tries = 0;
+    tries = lates = 0;
     clearTimeout(pend);
     pend = 0;
     start();
+    copies?.postMessage('plays');
     return true;
+  }
+
+  /* a test for this very phone: play a soft tone by one way out (3: a plain sound file, no Web Audio) for sec seconds.
+     Gives the seconds it lasted, or -1 if it never started. stop() ends it early */
+  function probe(w, sec, stop) {
+    const t0 = stamp();
+    let el = null,
+      g = null,
+      o = null,
+      first = 0,
+      was = 0;
+    if (w === 3) {
+      hush();
+      el = new Audio(file(sec + 6, (i, t) => 0.12 * Math.sin(1382.3 * t) * Math.min(1, t * 2)));
+      el.play().catch(() => {});
+    } else {
+      way = w;
+      start(6000);
+      busy = ctx.currentTime + sec + 10;
+      g = gain(0, fx);
+      o = ctx.createOscillator();
+      o.frequency.value = 220;
+      o.connect(g);
+      o.start();
+      to(g.gain, 0.12, 0.15);
+    }
+    note('test ' + w);
+    return new Promise(done => {
+      const id = setInterval(() => {
+        const n = stamp();
+        let on;
+        if (el) {
+          if (ctx.state === 'running') ctx.suspend(); /* nothing else beside it */
+          on = !el.paused && el.currentTime !== was;
+          was = el.currentTime;
+        } else on = ctx.state === 'running' && still() < 900 && ran;
+        if (on) first ||= n;
+        const s = first ? (n - first) / 1000 : 0;
+        if (!stop() && (on ? s < sec : !first && n - t0 < 6000)) return;
+        clearInterval(id);
+        if (el) {
+          el.pause();
+          URL.revokeObjectURL(el.src);
+        } else {
+          to(g.gain, 0, 0.05);
+          o.stop(ctx.currentTime + 0.4);
+        }
+        const r = first ? Math.min(sec, Math.round(s)) : -1;
+        note(`test ${w}: ${r} s`);
+        done(r);
+      }, 250);
+    });
+  }
+  /* after the test: keep to a way that lasted. ok[way] */
+  function settle(ok) {
+    if (apple && !ok[usual()]) {
+      const w = [0, 1, 2].find(w => ok[w]);
+      if (w >= 0) {
+        if (w < 2) S.far = false;
+        S.way = w;
+        save();
+      }
+    }
+    way = usual();
+    hush();
+    return way;
   }
 
   const quit = (l, tc = 0.25) => {
@@ -2820,10 +2930,7 @@ const A = (() => {
     }
     /* an iPhone takes long to switch its audio on again, so stay ready for a minute after a pause */
     if (!wanted() && ctx.state === 'running' && ctx.currentTime > busy + (apple && !document.hidden ? 60 : 0.5)) {
-      own = true;
-      ctx.suspend();
-      keep && keep.pause();
-      spk && spk.pause();
+      hush();
     }
   }
   function loud() {
@@ -2842,6 +2949,9 @@ const A = (() => {
     unlock,
     away,
     home,
+    byTap,
+    probe,
+    settle,
     asked,
     note,
     play,
@@ -3396,10 +3506,13 @@ T.done = () => {
 };
 /* pause from the lock screen or the headphones */
 const pauseAny = () => (X ? !X.paused && sPause() : pauseMix());
-/* the phone keeps the sound off: a practice waits for it, and the next press on play brings both back */
+/* the phone keeps the sound off. A practice goes on by the picture, and a tap anywhere brings its sound back */
 function silenced() {
   if (document.hidden || !A.lost) return;
-  if (X) pauseAny();
+  if (X && !X.over && !X.paused) {
+    A.byTap();
+    return toast('เครื่องตัดเสียง ฝึกต่อตามภาพได้เลย แตะกลางจอหนึ่งครั้งเพื่อเปิดเสียง', 8000);
+  }
   toast('เครื่องหยุดเสียงไว้ ถ้าเป็นซ้ำ ลองปิดแอปหรือแท็บ\u200bอื่นที่ใช้เสียง แล้วแตะเล่นอีกครั้ง', 8000);
 }
 A.on(e => {
@@ -3953,7 +4066,7 @@ function openAbout() {
   sheet(
     'วิธีใช้',
     `<h3>ก่อนนอน</h3><ol><li>กดเริ่มในหน้าวันนี้ หรือกดเล่นที่แถบล่าง</li><li>แตะรูปนาฬิกาเพื่อตั้งเวลาปิด เสียงจะค่อยๆ เบาลงจนเงียบ</li><li>แตะรูปพระจันทร์ จอจะดำสนิทและไม่ล็อกเองจนกว่าเสียงจะปิด</li></ol>
-   <h3>บน iPhone</h3><ul><li>เสียงออกได้แม้เปิดโหมดเงียบ ปรับดังเบาด้วยปุ่มข้างเครื่อง</li><li>ปิดจอแล้วเสียงเล่นต่อได้บน iOS 17.5 ขึ้นไป ถ้าเสียงหยุด ให้เปิดใน Safari แทนการเปิดในแอปอื่น หรือใช้หน้าจอพระจันทร์</li><li>เสียบชาร์จไว้เมื่อใช้หน้าจอพระจันทร์ทั้งคืน</li></ul><button class="strike" data-act="log" style="margin-top:10px">เสียงหยุดเอง ดูบันทึก</button>
+   <h3>บน iPhone</h3><ul><li>เสียงออกได้แม้เปิดโหมดเงียบ ปรับดังเบาด้วยปุ่มข้างเครื่อง</li><li>ปิดจอแล้วเสียงเล่นต่อได้บน iOS 17.5 ขึ้นไป ถ้าเสียงหยุด ให้เปิดใน Safari แทนการเปิดในแอปอื่น หรือใช้หน้าจอพระจันทร์</li><li>เสียบชาร์จไว้เมื่อใช้หน้าจอพระจันทร์ทั้งคืน</li></ul><button class="strike" data-act="log" style="margin:10px 10px 0 0">เสียงหยุดเอง ดูบันทึก</button><button class="strike" data-act="test" style="margin-top:10px">ตรวจเสียงเครื่องนี้</button>
    <h3>จูนความถี่</h3><p>ลากแป้นหรือแตะตัวเลขแล้วพิมพ์ค่าที่ต้องการ 20–2,000 Hz ละเอียด 0.1 Hz ระฆังและคลื่นความถี่ใช้ค่าเดียวกัน แตะขันเพื่อลองฟัง</p>
    <h3>เรื่องที่ควรรู้</h3><ul><li>การหายใจช้ามีหลักฐานหนักแน่นที่สุดในแอปนี้</li><li>เสียงธรรมชาติช่วยลดความเครียดและความรำคาญได้ในงานทบทวนปี 2021</li><li>ตัวเลขความถี่อย่าง 432 หรือ 528 Hz ยังไม่มีหลักฐานว่าพิเศษกว่าค่าอื่น</li><li>Binaural ช่วยความกังวลได้บ้างในบางงาน แต่เรื่องปรับคลื่นสมองยังไม่ลงตัว</li></ul>${refs([R.lab, R.nat, R.bin2, R.bin, R.bowl, R.noise])}
    <p class="warn">ใช้เพื่อการผ่อนคลาย ไม่ใช่การรักษา หากมีโรคหัวใจ ลมชัก โรคปอด หรือตั้งครรภ์ ปรึกษาแพทย์ก่อนฝึกกลั้นหายใจ</p>
@@ -3967,6 +4080,74 @@ function openLog() {
     `<p class="mute" style="margin:4px 0 14px">จดว่าเสียงเริ่ม หยุด หรือถูกเครื่องตัดตอนไหน เก็บในเครื่องนี้เท่านั้น ไม่ส่งไปที่ใดเอง ถ้าเสียงหยุดเอง ให้คัดลอกแล้วส่งให้ผู้ดูแลแอป</p><pre id="log">${esc(record())}</pre>`,
     `<button class="go" data-act="copylog">คัดลอก</button>`,
   );
+}
+
+/* ----- does this phone let the sound play on? -----
+   Four ways to play, one after another. The page of results is meant to be sent on as a screenshot. */
+const WAYS = [
+    [3, 'ไฟล์เสียงธรรมดา'],
+    [0, 'เสียงของแอป แบบปกติ'],
+    [1, 'เสียงของแอป แบบเดี่ยว'],
+    [2, 'เสียงของแอป ผ่านตัวเล่นสื่อ'],
+  ],
+  TEST = 20;
+let test = null;
+const testing = t => t === test && dlg.open && !!$('#test');
+function openTest() {
+  test = null;
+  sheet(
+    'ตรวจเสียงเครื่องนี้',
+    `<p class="mute" style="margin:4px 0 14px">เล่นเสียงเบาๆ 4 วิธี วิธีละ ${TEST} วินาที เพื่อดูว่าโทรศัพท์ตัดเสียงวิธีไหน เปิดหน้านี้ค้างไว้จนจบ</p><ul id="test">${WAYS.map(([w, n]) => `<li><span>${n}</span><b data-w="${w}">รอ</b></li>`).join('')}</ul><p id="verdict" role="status"></p>`,
+    `<button class="go" data-act="runtest">เริ่ม</button>`,
+  );
+}
+async function runTest(b) {
+  if (test?.tap) return test.tap(); /* a tap to go on after a cut */
+  if (X && !X.paused) sPause();
+  if (A.playing) pauseMix();
+  if (!A.unlock()) return toast('เบราว์เซอร์นี้เล่นเสียงของแอปไม่ได้');
+  const t = (test = { ok: {}, tap: null }),
+    end = $('#verdict');
+  end.textContent = '';
+  wake(true);
+  for (const [i, [w]] of WAYS.entries()) {
+    const out = $(`#test [data-w="${w}"]`);
+    b.textContent = `กำลังตรวจ ${i + 1} จาก ${WAYS.length}`;
+    b.disabled = true;
+    out.textContent = 'กำลังเล่น';
+    const s = await A.probe(w, TEST, () => !testing(t) || document.hidden);
+    if (!testing(t)) break;
+    t.ok[w] = s >= TEST;
+    out.textContent = s >= TEST ? `ต่อเนื่อง ${s} วินาที` : s < 0 ? 'ไม่มีเสียงออก' : `หยุดที่ ${s} วินาที`;
+    out.className = s >= TEST ? 'y' : 'n';
+    if (s < TEST && i < WAYS.length - 1) {
+      /* the phone may want a tap before it plays again */
+      b.disabled = false;
+      b.textContent = 'ตรวจข้อต่อไป';
+      b.focus();
+      await new Promise(ok => (t.tap = ok));
+      t.tap = null;
+      if (!testing(t)) break;
+      A.unlock();
+    }
+  }
+  wake(false);
+  const way = A.settle(t.ok);
+  if (!testing(t)) return;
+  test = null;
+  const own = [0, 1, 2].filter(w => t.ok[w]).length;
+  const os = /OS (\d+(?:_\d+)+)/.exec(navigator.userAgent);
+  end.innerHTML =
+    (own === 3 && t.ok[3]
+      ? 'ครั้งนี้ไม่มีอะไรตัดเสียง'
+      : own
+        ? 'เลือกวิธีที่เล่นต่อเนื่องให้แล้ว กลับไปใช้แอปได้เลย'
+        : t.ok[3]
+          ? 'เครื่องนี้ยอมให้เล่นเฉพาะไฟล์เสียงธรรมดา'
+          : 'ถูกตัดทุกวิธี แม้แต่ไฟล์เสียงธรรมดา น่าจะมีแอปหรือการตั้งค่าอื่นในเครื่องที่แย่งเสียง') +
+    `<br><small class="mute">ถ่ายภาพหน้าจอนี้ส่งให้ผู้ดูแลแอปได้ (วิธี ${way}, ${navigator.audioSession?.type || 'ไม่มี session'}${os ? ', iOS ' + os[1].replace(/_/g, '.') : ''}${navigator.standalone ? ', หน้าจอโฮม' : ''})</small>`;
+  b.disabled = false;
+  b.textContent = 'ตรวจอีกครั้ง';
 }
 
 /* ----- navigation ----- */
@@ -4224,6 +4405,8 @@ const setSw = (b, v) => b.setAttribute('aria-checked', v);
 const ACT = {
   about: openAbout,
   log: openLog,
+  test: openTest,
+  runtest: runTest,
   copylog: async b => {
     let ok = true;
     try {

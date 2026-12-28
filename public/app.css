@@ -1126,6 +1126,33 @@ dialog::backdrop {
 .refs a {
   padding: 6px 0;
 }
+#test {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+#test li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+#test b {
+  flex: none;
+  font-weight: 400;
+  color: var(--mute);
+}
+#test .y {
+  color: var(--ink);
+}
+#test .n {
+  color: var(--brass);
+}
+#verdict {
+  margin: 16px 0 0;
+}
 #log {
   margin: 0;
   font:
