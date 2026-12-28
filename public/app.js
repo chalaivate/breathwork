@@ -3522,7 +3522,7 @@ const Tape = (() => {
     worked = false,
     fine = false /* a file has played on for a while */,
     at = -1e9 /* the last start */,
-    rose = -1e9 /* its first sound */,
+    rose = -1e9 /* the last time there was sound after silence */,
     seen = 0 /* the file was last seen moving */,
     cutAt = -1e9 /* the phone last took the sound */,
     struck = -1e9 /* the phone last said so itself */,
@@ -3773,13 +3773,29 @@ const Tape = (() => {
     if (Math.abs(c - cur.c) > 0.25) e.currentTime = cur.c = c;
   }
   function push() {
-    const f = cur;
-    f.el._off = false;
-    f.el.play().catch(e => {
-      if (f !== cur || own || e.name === 'AbortError') return;
+    const f = cur,
+      el = f.el;
+    el._off = false;
+    el.play().catch(e => {
+      if (f !== cur || el !== f.el || own || e.name === 'AbortError') return;
       note('refused: ' + e.name);
-      if (e.name === 'NotAllowedError' && !document.hidden) giveUp(); /* it wants a tap */
+      if (e.name !== 'NotAllowedError' || document.hidden || covered()) return;
+      if (f.moved) return giveUp(); /* it wants a tap */
+      move();
+      push();
     });
+  }
+  /* the current file goes to the other element: this one has got stuck, or may not play */
+  function move() {
+    const e = cur.el;
+    if (nxt?.el) nxt = null; /* put() drops it. Another one will be mixed */
+    old = null;
+    off(e);
+    e._f = null;
+    cur.moved = true;
+    put(cur);
+    note('moved');
+    reach();
   }
 
   /* a file that does not load is asked for again, and after some attempts another one is mixed */
@@ -3934,6 +3950,11 @@ const Tape = (() => {
         watch();
       }
     }
+    if (f === cur && !f.live && covered() && old.el.loop && old.el.currentTime > old.b - old.a) {
+      /* the next file does not start: go back in the one before, ahead of its fading out */
+      old.el.currentTime = EARLY + JOIN;
+      note('the one before again');
+    }
     if (f !== cur || !f.live) return;
     if (old && pos() >= until) {
       off(old.el);
@@ -3974,12 +3995,12 @@ const Tape = (() => {
       resume();
       return;
     }
-    f.live = worked = true;
+    f.live = f.heard = worked = true;
     spoilt = 0;
     if (brief < 3) lost = false;
     exact.clear(pend);
     doubt = 0;
-    rose = n;
+    if (!old) rose = n;
     run(f.a + f.c);
     note('sound');
     if (old && until === Infinity) {
@@ -4059,11 +4080,14 @@ const Tape = (() => {
   }
   /* start the sound again where the programme is now. Gives true if that is another file */
   function resume() {
-    const e = cur.el;
     if (passed()) return true;
+    const e = cur.el,
+      /* the file before plays on and on: nothing is missing, so leave its element alone */
+      stay = covered() && old.el.loop && cur.kind === 'next';
     tried = stamp();
     if (!e.paused) off(e);
-    if (e.error || (tries > 3 && tries % 2)) e.load(); /* perhaps the player itself has got stuck */
+    if (!stay && tries % 2 === 0 && tries > (cur.heard || !e.readyState ? 3 : 1)) move();
+    else if (e.error) e.load();
     reach();
     push();
     if (tries < 5) exact.set(mind, 90);
